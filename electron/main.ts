@@ -1,4 +1,4 @@
-import './userData' // must stay the first import: fixes the data folder before any store is constructed
+import { PORTABLE_V3_TEST } from './userData' // must stay the first import: fixes the data folder before any store is constructed
 import { app, BrowserWindow, dialog, ipcMain, Menu, Notification, screen, shell } from 'electron'
 import Store from 'electron-store'
 import { join } from 'node:path'
@@ -45,12 +45,14 @@ if (!app.requestSingleInstanceLock()) {
     }
   })
 }
-if (process.defaultApp && process.argv.length >= 2) {
-  app.setAsDefaultProtocolClient('tuberx', process.execPath, [process.argv[1]])
-  app.setAsDefaultProtocolClient('tuberxlater', process.execPath, [process.argv[1]])
-} else {
-  app.setAsDefaultProtocolClient('tuberx')
-  app.setAsDefaultProtocolClient('tuberxlater')
+if (!PORTABLE_V3_TEST) {
+  if (process.defaultApp && process.argv.length >= 2) {
+    app.setAsDefaultProtocolClient('tuberx', process.execPath, [process.argv[1]])
+    app.setAsDefaultProtocolClient('tuberxlater', process.execPath, [process.argv[1]])
+  } else {
+    app.setAsDefaultProtocolClient('tuberx')
+    app.setAsDefaultProtocolClient('tuberxlater')
+  }
 }
 app.on('open-url', (e, url) => {
   e.preventDefault()

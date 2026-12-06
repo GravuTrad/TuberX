@@ -1,4 +1,5 @@
 import Store from 'electron-store'
+import { PORTABLE_V3_TEST } from './userData'
 import { app } from 'electron'
 import { join } from 'node:path'
 import { renameSync } from 'node:fs'
@@ -30,7 +31,7 @@ const store = () => {
 }
 
 export function defaultDestination(): string {
-  return join(app.getPath('videos'), 'TuberX')
+  return PORTABLE_V3_TEST ? join(app.getPath('userData'), 'downloads') : join(app.getPath('videos'), 'TuberX')
 }
 
 export function getSettings(): Settings {
