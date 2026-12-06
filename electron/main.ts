@@ -126,7 +126,7 @@ function restoredBounds(): { x?: number; y?: number; width: number; height: numb
   return { ...saved, width: Math.max(MIN_BOUNDS.width, saved.width), height: Math.max(MIN_BOUNDS.height, saved.height) }
 }
 
-function createWindow(load = initialized) {
+function createWindow(load = initialized, initialMaximized?: boolean) {
   rendererReady = false
   const bounds = restoredBounds()
   win = new BrowserWindow({
@@ -164,7 +164,7 @@ function createWindow(load = initialized) {
   const w = win
   const showAnyway = (why: string) => {
     if (!w || w.isDestroyed() || w.isVisible()) return
-    if (getSettings().startMaximized) w.maximize()
+    if (initialMaximized ?? getSettings().startMaximized) w.maximize()
     w.show()
     engineLog('app', `window shown: ${why} (${sinceLaunch()})`)
   }
@@ -242,10 +242,11 @@ app.whenReady().then(async () => {
       startupTasks.open()
     }
   })
-  if (!win) createWindow(false)
+  // Share the startup settings snapshot between the window and service initialization.
+  const settings = getSettings()
+  if (!win) createWindow(false, settings.startMaximized)
   await new Promise<void>(resolve => setImmediate(resolve))
   if (!win || startupTasks.isClosed) return
-  const settings = getSettings()
   startupTasks.schedule(async () => {
     try { await mkdir(settings.destination, { recursive: true }) } catch { /* picked later */ }
   }, 2)

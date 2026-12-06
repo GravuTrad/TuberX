@@ -1,6 +1,6 @@
 import { test } from 'bun:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { copyFileSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createHash } from 'node:crypto'
@@ -262,3 +262,45 @@ test('closing the scheduler aborts its shared cancellation signal exactly once',
   assert.equal(tasks.signal.aborted, true)
   assert.equal(aborted, 1)
 })
+
+test('native engine replacement leaves a live old executable usable during activation', async () => {
+  const { dir, cleanup } = sandbox()
+  const stage = join(dir, 'yt-dlp.new')
+  const exe = process.platform === 'win32' ? 'yt-dlp.exe' : 'yt-dlp'
+  let child: ReturnType<typeof Bun.spawn> | undefined
+  try {
+    mkdirSync(stage)
+    copyFileSync(process.execPath, join(stage, exe))
+    const { path: old } = await activateGeneration(dir, stage, exe, async path => {
+      const probe = Bun.spawn([path, '--version'], { stdout: 'pipe', stderr: 'pipe' })
+      assert.equal(await probe.exited, 0)
+      return 'old'
+    })
+    // Keep an actual executable running, including Windows image-file sharing restrictions.
+    child = Bun.spawn([old, '-e', "console.log('old-started'); while (!(await Bun.file(process.argv[1]).exists())) await Bun.sleep(50); console.log('old-finished')", join(dir, 'release-old')], { stdout: 'pipe', stderr: 'pipe' })
+    const reader = (child.stdout as ReadableStream<Uint8Array>).getReader()
+    const first = await reader.read()
+    assert.match(new TextDecoder().decode(first.value), /old-started/)
+    mkdirSync(stage)
+    copyFileSync(process.execPath, join(stage, exe))
+    const { path: next } = await activateGeneration(dir, stage, exe, async path => {
+      assert.deepEqual(generationCandidates(dir, exe), [old])
+      const probe = Bun.spawn([path, '--version'], { stdout: 'pipe', stderr: 'pipe' })
+      assert.equal(await probe.exited, 0)
+      return 'new'
+    })
+    assert.deepEqual(generationCandidates(dir, exe), [next, old])
+    writeFileSync(join(dir, 'release-old'), '')
+    let output = ''
+    for (;;) {
+      const r = await reader.read()
+      if (r.done) break
+      output += new TextDecoder().decode(r.value)
+    }
+    assert.equal(await child.exited, 0)
+    assert.match(output, /old-finished/)
+  } finally {
+    if (child) { child.kill(); await child.exited }
+    cleanup()
+  }
+}, 30000)
