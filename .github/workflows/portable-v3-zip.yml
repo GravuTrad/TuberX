@@ -1,0 +1,142 @@
+name: Extract exact V3 portable payload for HDD comparison
+on:
+  push:
+    branches: [portable-v3-zip-test]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  extract:
+    if: github.repository == 'GravuTrad/TuberX'
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - name: Download previously validated portable artifact
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          gh run download 47713216841 --repo GravuTrad/TuberX --name TuberX-V3-Portable-Windows-x64 --dir source-package
+          $exe = Get-Item source-package/TuberX-Portable-0.3.15-V3-test-x64.exe
+          $expected = ((Get-Content "$($exe.FullName).sha256" -Raw).Trim() -split '\s+')[0]
+          if ((Get-FileHash $exe.FullName -Algorithm SHA256).Hash -ne $expected) { throw 'Original portable checksum mismatch' }
+      - name: Capture the exact running portable payload
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force validation,zip-package | Out-Null
+          $env:TUBERX_USER_DATA = Join-Path $env:RUNNER_TEMP 'TuberX-source-extract'
+          New-Item -ItemType Directory -Force $env:TUBERX_USER_DATA | Out-Null
+          @{settings=@{settingsVersion=14;autoUpdateEngine=$false;updateCheckEvery='never';destination=(Join-Path $env:TUBERX_USER_DATA 'downloads')}} |
+            ConvertTo-Json -Depth 4 | Set-Content (Join-Path $env:TUBERX_USER_DATA 'settings.json')
+          $launcher = Start-Process (Resolve-Path source-package/TuberX-Portable-0.3.15-V3-test-x64.exe).Path -PassThru
+          $log = Join-Path $env:TUBERX_USER_DATA 'logs/engine.log'
+          try {
+            $watch = [Diagnostics.Stopwatch]::StartNew()
+            $source = $null
+            while ($watch.Elapsed.TotalSeconds -lt 180) {
+              if ((Test-Path $log) -and (@(Get-Content $log) -match 'renderer frame opportunity')) {
+                $candidates = @(Get-Process -Name TuberX -ErrorAction SilentlyContinue | Where-Object { $_.Path -and (Test-Path (Join-Path (Split-Path $_.Path) 'resources/app.asar')) })
+                if ($candidates.Count -gt 0) { $source = Split-Path $candidates[0].Path; break }
+              }
+              Start-Sleep -Milliseconds 200
+            }
+            if (!$source) { throw 'No running extracted app payload was found' }
+            $source = (Resolve-Path $source).Path
+            $dest = (Resolve-Path zip-package).Path
+            robocopy $source $dest /E /COPY:DAT /DCOPY:DAT /R:2 /W:1 /NFL /NDL /NJH /NJS /NP
+            if ($LASTEXITCODE -ge 8) { throw "Payload copy failed: robocopy $LASTEXITCODE" }
+            $global:LASTEXITCODE = 0
+            $files = @(Get-ChildItem $source -File -Recurse -Force)
+            $copies = @(Get-ChildItem $dest -File -Recurse -Force)
+            if ($files.Count -ne $copies.Count) { throw 'File count mismatch' }
+            $report = foreach ($file in $files) {
+              $rel = [IO.Path]::GetRelativePath($source, $file.FullName)
+              $hash = (Get-FileHash $file.FullName -Algorithm SHA256).Hash
+              if ($hash -ne (Get-FileHash (Join-Path $dest $rel) -Algorithm SHA256).Hash) { throw "File differs: $rel" }
+              [pscustomobject]@{file=$rel;sha256=$hash;bytes=$file.Length}
+            }
+            $report | ConvertTo-Json -Depth 3 | Set-Content validation/payload-sha256.json
+            "Copied and verified $($files.Count) files from the original portable payload." | Tee-Object -FilePath validation/extraction.txt
+            Copy-Item $log validation/source-engine.log
+          } finally {
+            Get-Process -Name TuberX -ErrorAction SilentlyContinue | ForEach-Object { if ($_.MainWindowHandle -ne 0) { [void]$_.CloseMainWindow() } }
+            Start-Sleep -Seconds 3
+            Get-Process -Name TuberX -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+            if (!$launcher.HasExited) { $launcher.WaitForExit(5000) | Out-Null }
+            if (!$launcher.HasExited) { Stop-Process -Id $launcher.Id -Force -ErrorAction SilentlyContinue }
+          }
+      - name: Smoke-test directly launched extracted application
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:TUBERX_USER_DATA = Join-Path $env:RUNNER_TEMP 'TuberX-zip-smoke'
+          New-Item -ItemType Directory -Force $env:TUBERX_USER_DATA | Out-Null
+          @{settings=@{settingsVersion=14;autoUpdateEngine=$false;updateCheckEvery='never';destination=(Join-Path $env:TUBERX_USER_DATA 'downloads')}} |
+            ConvertTo-Json -Depth 4 | Set-Content (Join-Path $env:TUBERX_USER_DATA 'settings.json')
+          $log = Join-Path $env:TUBERX_USER_DATA 'logs/engine.log'
+          $results = @()
+          foreach ($trial in 1,2) {
+            if (Test-Path $log) { Remove-Item $log }
+            $watch = [Diagnostics.Stopwatch]::StartNew()
+            $p = Start-Process (Resolve-Path zip-package/TuberX.exe).Path -PassThru
+            $observed = $null
+            try {
+              while ($watch.Elapsed.TotalSeconds -lt 120) {
+                if ((Test-Path $log) -and (@(Get-Content $log) -match 'renderer frame opportunity')) {
+                  $observed = [int]$watch.ElapsedMilliseconds
+                  break
+                }
+                Start-Sleep -Milliseconds 100
+              }
+            } finally {
+              Get-Process -Name TuberX -ErrorAction SilentlyContinue | ForEach-Object { if ($_.MainWindowHandle -ne 0) { [void]$_.CloseMainWindow() } }
+              Start-Sleep -Seconds 2
+              Get-Process -Name TuberX -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+              if (Test-Path $log) { Copy-Item $log "validation/zip-$trial-engine.log" }
+            }
+            if ($null -eq $observed) { throw "No renderer frame marker in trial $trial" }
+            $results += [pscustomobject]@{trial=$trial;launch_to_frame_observed_ms=$observed}
+          }
+          $results | ConvertTo-Json | Tee-Object -FilePath validation/zip-startup.json
+      - name: Add isolated profile launcher and notes
+        shell: pwsh
+        run: |
+          @'
+          @echo off
+          setlocal
+          set "TUBERX_USER_DATA=%APPDATA%\TuberX-V3-test"
+          if not exist "%TUBERX_USER_DATA%" mkdir "%TUBERX_USER_DATA%"
+          >>"%TUBERX_USER_DATA%\launch-times-zip.txt" echo %date% %time% - ZIP launch requested
+          start "" "%~dp0TuberX.exe"
+          '@ | Set-Content zip-package/Lancer-V3-ZIP.cmd -Encoding ascii
+          @'
+          TuberX 0.3.15 V3 - extracted portable for HDD comparison
+          This contains the exact verified files extracted from the previously validated V3 portable executable.
+          No source rebuild, changed engine versions, installation or per-launch self-extraction.
+          Extract the complete ZIP once into a new directory on D:.
+          Close every TuberX instance before launching Lancer-V3-ZIP.cmd.
+          Uses the same isolated V3 profile as the previous executable:
+          %APPDATA%\TuberX-V3-test
+          Logs: %APPDATA%\TuberX-V3-test\logs\engine.log
+          ZIP start times: %APPDATA%\TuberX-V3-test\launch-times-zip.txt
+          Keep Windows Defender enabled. Unsigned experimental software.
+          '@ | Set-Content zip-package/README-ZIP.txt -Encoding ascii
+      - name: Upload extracted portable ZIP
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: TuberX-V3-Portable-ZIP-Windows-x64
+          path: zip-package/
+          include-hidden-files: true
+          if-no-files-found: error
+          compression-level: 6
+          retention-days: 7
+      - name: Upload verification report
+        if: always()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: TuberX-V3-ZIP-verification
+          path: validation/
+          if-no-files-found: warn
+          retention-days: 7
