@@ -1,0 +1,145 @@
+name: Windows startup stress A-B-C (fork only)
+on:
+  push:
+    branches: [windows-startup-stress]
+permissions:
+  contents: read
+jobs:
+  compare:
+    if: github.repository == 'GravuTrad/TuberX'
+    runs-on: windows-latest
+    timeout-minutes: 50
+    env:
+      CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: harness
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          ref: 4fb3a7b84cf8cd955ea4662fa6b09919fc279e6e
+          path: baseline
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          ref: f12b65495c041ccd536c79c244b1354343943026
+          path: v2
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          ref: fe12fb0d0e6eb5822d1255b4fb4ebac771d5a334
+          path: v3
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+      - name: Record test conditions and fetch identical binaries
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          New-Item -ItemType Directory -Force stress-report | Out-Null
+          foreach ($variant in @('baseline','v2','v3')) { "$variant : $(git -C $variant rev-parse HEAD)" | Add-Content stress-report/build-info.txt }
+          Get-CimInstance Win32_Processor | Select-Object Name,NumberOfLogicalProcessors | ConvertTo-Json | Set-Content stress-report/cpu.json
+          Push-Location v2
+          try {
+            $env:Path = "$env:SystemRoot\System32;$env:Path;C:\Program Files\Git\usr\bin"
+            bun install --frozen-lockfile
+            bun scripts/fetch-tools.ts win32
+            bun scripts/fetch-pot.ts
+            foreach ($variant in @('baseline','v3')) {
+              $root = Join-Path (Resolve-Path "../$variant").Path 'resources'
+              foreach ($dir in @('bin','pot')) {
+                $src = (Resolve-Path "resources/$dir").Path
+                $dst = Join-Path $root $dir
+                New-Item -ItemType Directory -Force $dst | Out-Null
+                Copy-Item -Path (Join-Path $src '*') -Destination $dst -Recurse -Force -ErrorAction Stop
+              }
+            }
+          } finally { Pop-Location }
+      - name: Verify native V3 tests before adding benchmark-only instrumentation
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          Copy-Item v2/tests/run.test.ts v3/tests/run.test.ts -Force
+          Copy-Item v2/tests/spawn-safety.test.ts v3/tests/spawn-safety.test.ts -Force
+          Push-Location v3
+          try {
+            bun install --frozen-lockfile
+            bun run typecheck
+            bun test
+            bun scripts/i18n-check.ts
+          } finally { Pop-Location }
+      - name: Instrument only disposable benchmark builds and compile
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          foreach ($variant in @('baseline','v2','v3')) {
+            Push-Location $variant
+            try {
+              $run = 'electron/engine/run.ts'
+              $code = Get-Content $run -Raw
+              $needle = '  const child = spawn(cmd, args, {'
+              if ([regex]::Matches($code, [regex]::Escape($needle)).Count -ne 1) { throw 'Unexpected run() source' }
+              $prefix = @'
+          import { appendFileSync as benchAppend } from 'node:fs'
+          import { join as benchJoin, basename as benchBasename } from 'node:path'
+          '@
+              $inject = @'
+            if (process.env.TUBERX_BENCH_TRACE && process.env.TUBERX_USER_DATA) {
+              const kind = args.includes('--dump-single-json') ? 'metadata' : (args.includes('--version') || args.includes('-version') ? 'version' : 'other')
+              const delay = Number(process.env.TUBERX_BENCH_SPAWN_MS || 0)
+              const trace = benchJoin(process.env.TUBERX_USER_DATA, 'spawn-trace.log')
+              benchAppend(trace, JSON.stringify({ event: 'begin', at: Date.now(), kind, tool: benchBasename(cmd) }) + '\n')
+              if (delay > 0) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, delay)
+              benchAppend(trace, JSON.stringify({ event: 'end', at: Date.now(), kind, tool: benchBasename(cmd) }) + '\n')
+            }
+          '@
+              Set-Content $run ($prefix + "`n" + $code.Replace($needle, $inject + "`n" + $needle)) -Encoding utf8
+              $db = 'electron/db/database.ts'
+              $code = Get-Content $db -Raw
+              $needle = "  constructor(file = join(app.getPath('userData'), 'tuberx.db')) {"
+              if (!$code.Contains($needle)) { throw 'Unexpected database constructor' }
+              $inject = @'
+              const benchDelay = Number(process.env.TUBERX_BENCH_DB_MS || 0)
+              if (process.env.TUBERX_BENCH_TRACE && benchDelay > 0) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, benchDelay)
+          '@
+              Set-Content $db ($code.Replace($needle, $needle + "`n" + $inject)) -Encoding utf8
+              bun install --frozen-lockfile
+              bun x vite build
+              bun x electron-builder --win --x64 --dir --publish never
+            } finally { Pop-Location }
+          }
+      - name: Verify packaged payloads byte for byte
+        shell: pwsh
+        run: |
+          foreach ($subdir in @('bin','pot')) {
+            $root = (Resolve-Path "baseline/release/win-unpacked/resources/$subdir").Path
+            $files = @(Get-ChildItem $root -File -Recurse -Force)
+            foreach ($variant in @('v2','v3')) {
+              $other = (Resolve-Path "$variant/release/win-unpacked/resources/$subdir").Path
+              $count = @(Get-ChildItem $other -File -Recurse -Force | Where-Object { $_.Name -ne 'tool-manifest.json' }).Count
+              if ($files.Count -ne $count) { throw "Payload count mismatch: $variant/$subdir" }
+              foreach ($file in $files) {
+                $rel = [IO.Path]::GetRelativePath($root, $file.FullName)
+                if ((Get-FileHash $file.FullName -Algorithm SHA256).Hash -ne (Get-FileHash (Join-Path $other $rel) -Algorithm SHA256).Hash) { throw "Payload mismatch: $variant/$subdir/$rel" }
+              }
+            }
+          }
+          'All engine and helper files match (except V2/V3 manifest).' | Add-Content stress-report/build-info.txt
+      - name: Run 36 interleaved local startup measurements
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          & ./harness/benchmarks/windows-stress.ps1
+      - name: Upload diagnostics (not instrumented executables)
+        if: always()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: TuberX-Windows-ABC-stress
+          path: stress-report/
+          if-no-files-found: warn
+          retention-days: 7
