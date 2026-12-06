@@ -277,7 +277,7 @@ test('native engine replacement leaves a live old executable usable during activ
       return 'old'
     })
     // Keep an actual executable running, including Windows image-file sharing restrictions.
-    child = Bun.spawn([old, '-e', "console.log('old-started'); while (!(await Bun.file(process.argv[1]).exists())) await Bun.sleep(50); console.log('old-finished')", join(dir, 'release-old')], { stdout: 'pipe', stderr: 'pipe' })
+    child = Bun.spawn([old, '-e', "console.log('old-started'); const until = Date.now()+15000; while (!(await Bun.file(process.env.TUBERX_TEST_RELEASE).exists())) { if (Date.now()>until) process.exit(2); await Bun.sleep(50) }; console.log('old-finished')"], { stdout: 'pipe', stderr: 'pipe', env: { ...process.env, TUBERX_TEST_RELEASE: join(dir, 'release-old') } })
     const reader = (child.stdout as ReadableStream<Uint8Array>).getReader()
     const first = await reader.read()
     assert.match(new TextDecoder().decode(first.value), /old-started/)
