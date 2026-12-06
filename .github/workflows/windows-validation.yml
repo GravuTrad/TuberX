@@ -1,0 +1,127 @@
+name: Windows startup validation (fork only)
+on:
+  push:
+    branches: [windows-build-v2]
+permissions:
+  contents: read
+jobs:
+  build:
+    if: github.repository == 'GravuTrad/TuberX'
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+      - name: Install dependencies and verify source
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          bun install --frozen-lockfile
+          bun run typecheck
+          bun test
+          bun scripts/i18n-check.ts
+      - name: Fetch Windows tools and PO helper
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $env:Path = "$env:SystemRoot\System32;$env:Path;C:\Program Files\Git\usr\bin"
+          Get-Command tar, du, npm
+          bun scripts/fetch-tools.ts win32
+          bun scripts/fetch-pot.ts
+          if (!(Test-Path resources/pot/node_modules-win32/canvas/build/Release/canvas.node)) { throw 'Windows canvas addon missing' }
+      - name: Build native Windows x64 packages without publishing
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          bun x vite build
+          bun x electron-builder --win --x64 --publish never
+      - name: Validate packaged manifest and prepare checksums
+        shell: pwsh
+        run: |
+          $manifest = 'release/win-unpacked/resources/bin/tool-manifest.json'
+          $m = Get-Content $manifest -Raw | ConvertFrom-Json
+          if ($m.platform -ne 'win32' -or $m.arch -ne 'x64') { throw 'Invalid Windows manifest' }
+          foreach ($n in @('yt-dlp','ffmpeg','aria2c','deno')) {
+            $entry = $m.tools.$n
+            if (!$entry.version) { throw "Missing version in manifest: $n" }
+            $exe = Join-Path 'release/win-unpacked/resources/bin' $entry.file
+            if ((Get-FileHash $exe -Algorithm SHA256).Hash.ToLowerInvariant() -ne $entry.sha256) { throw "Manifest hash mismatch: $n" }
+          }
+          Get-Content $manifest
+          New-Item -ItemType Directory -Force validation | Out-Null
+          Copy-Item $manifest validation/tool-manifest.json
+          Get-ChildItem release/*.exe | Get-FileHash -Algorithm SHA256 | Format-Table -AutoSize | Out-String -Width 250 | Set-Content validation/SHA256.txt
+          if (@(Get-ChildItem release/*Portable*.exe).Count -ne 1 -or @(Get-ChildItem release/*Setup*.exe).Count -ne 1) { throw 'Expected both Windows packages' }
+      - name: Upload unsigned test packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: TuberX-v2-Windows-x64
+          path: |
+            release/*Portable*.exe
+            release/*Setup*.exe
+            release/*.exe.sha256
+            validation/SHA256.txt
+            validation/tool-manifest.json
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+      - name: Measure fresh-profile and repeated launches
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $results = @()
+          $targets = @(
+            @{ name = 'unpacked'; exe = (Resolve-Path 'release/win-unpacked/TuberX.exe').Path },
+            @{ name = 'portable'; exe = (Get-ChildItem release/*Portable*.exe | Select-Object -First 1).FullName }
+          )
+          foreach ($target in $targets) {
+            $profile = Join-Path $env:RUNNER_TEMP ("TuberX-v2-" + $target.name)
+            New-Item -ItemType Directory -Force $profile | Out-Null
+            $env:TUBERX_USER_DATA = $profile
+            $settings = @{settings=@{settingsVersion=14;autoUpdateEngine=$false;updateCheckEvery='never';destination=(Join-Path $profile 'downloads')}}
+            $settings | ConvertTo-Json -Depth 4 | Set-Content (Join-Path $profile 'settings.json')
+            foreach ($trial in 1,2) {
+              $log = Join-Path $profile 'logs/engine.log'
+              if (Test-Path $log) { Remove-Item $log }
+              $watch = [Diagnostics.Stopwatch]::StartNew()
+              $p = Start-Process -FilePath $target.exe -PassThru
+              $observed = $null
+              try {
+                while ($watch.Elapsed.TotalSeconds -lt 180) {
+                  if (Test-Path $log) {
+                    $lines = @(Get-Content $log -ErrorAction SilentlyContinue)
+                    if ($lines -match 'renderer frame opportunity|renderer paint signal timeout after mount') {
+                      $observed = [int]$watch.ElapsedMilliseconds
+                      break
+                    }
+                  }
+                  Start-Sleep -Milliseconds 100
+                }
+                Start-Sleep -Seconds 1
+              } finally {
+                Get-Process -Name TuberX -ErrorAction SilentlyContinue | ForEach-Object { if ($_.MainWindowHandle -ne 0) { [void]$_.CloseMainWindow() } }
+                Start-Sleep -Seconds 2
+                if (!$p.HasExited) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
+                Get-Process -Name TuberX -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+                if (Test-Path $log) { Copy-Item $log "validation/$($target.name)-$trial-engine.log" }
+                $results += [pscustomobject]@{package=$target.name;trial=$trial;launch_to_observed_ready_ms=$observed;log=if(Test-Path $log){@(Get-Content $log | Where-Object {$_ -match '\[app\]'})}else{@()}}
+                ConvertTo-Json -InputObject @($results) -Depth 6 | Set-Content validation/startup-results.json
+              }
+              if ($null -eq $observed) { throw "Renderer readiness not observed: $($target.name) trial $trial" }
+            }
+          }
+          Get-Content validation/startup-results.json
+      - name: Upload startup diagnostic report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: TuberX-v2-Windows-startup-report
+          path: validation/
+          if-no-files-found: warn
+          retention-days: 7
