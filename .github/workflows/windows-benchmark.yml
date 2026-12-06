@@ -1,0 +1,177 @@
+name: Windows startup A-B benchmark (fork only)
+on:
+  push:
+    branches: [windows-startup-benchmark]
+permissions:
+  contents: read
+jobs:
+  compare:
+    if: github.repository == 'GravuTrad/TuberX'
+    runs-on: windows-latest
+    timeout-minutes: 50
+    env:
+      CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: candidate
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          ref: 4fb3a7b84cf8cd955ea4662fa6b09919fc279e6e
+          path: baseline
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+      - name: Fetch identical external resources once
+        shell: pwsh
+        working-directory: candidate
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $env:Path = "$env:SystemRoot\System32;$env:Path;C:\Program Files\Git\usr\bin"
+          bun install --frozen-lockfile
+          bun scripts/fetch-tools.ts win32
+          bun scripts/fetch-pot.ts
+          Copy-Item resources/bin ../baseline/resources/ -Recurse -Force
+          Copy-Item resources/pot ../baseline/resources/ -Recurse -Force
+          if (!(Test-Path ../baseline/resources/bin/win32/yt-dlp/yt-dlp.exe)) { throw 'Baseline resource copy failed' }
+      - name: Build original and V2 with identical packaging targets
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          foreach ($variant in @('baseline','candidate')) {
+            Push-Location $variant
+            try {
+              bun install --frozen-lockfile
+              bun x vite build
+              bun x electron-builder --win portable --x64 --publish never
+            } finally { Pop-Location }
+          }
+      - name: Verify identical tool payloads and capture machine information
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force benchmark | Out-Null
+          $report = @()
+          foreach ($subdir in @('bin','pot')) {
+            $root = (Resolve-Path "baseline/release/win-unpacked/resources/$subdir").Path
+            $other = (Resolve-Path "candidate/release/win-unpacked/resources/$subdir").Path
+            $files = @(Get-ChildItem $root -File -Recurse)
+            $count = @(Get-ChildItem $other -File -Recurse | Where-Object { $_.Name -ne 'tool-manifest.json' }).Count
+            if ($files.Count -ne $count) { throw "Payload count mismatch: $subdir" }
+            foreach ($file in $files) {
+              $rel = [IO.Path]::GetRelativePath($root, $file.FullName)
+              $a = (Get-FileHash $file.FullName -Algorithm SHA256).Hash
+              $b = (Get-FileHash (Join-Path $other $rel) -Algorithm SHA256).Hash
+              if ($a -ne $b) { throw "Resource mismatch: $subdir/$rel" }
+              $report += [pscustomobject]@{file="$subdir/$rel";sha256=$a}
+            }
+          }
+          $report | ConvertTo-Json -Depth 3 | Set-Content benchmark/resource-hashes.json
+          Get-CimInstance Win32_Processor | Select-Object Name,NumberOfLogicalProcessors | ConvertTo-Json | Set-Content benchmark/cpu.json
+          Get-CimInstance Win32_OperatingSystem | Select-Object Caption,Version,TotalVisibleMemorySize | ConvertTo-Json | Set-Content benchmark/os.json
+          Get-ChildItem baseline/release/*Portable*.exe,candidate/release/*Portable*.exe | Select-Object FullName,Length | ConvertTo-Json | Set-Content benchmark/packages.json
+      - name: Interleaved repeated startup comparison
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $results = [Collections.Generic.List[object]]::new()
+          # Identical settings; no network update work. Fresh profile does not mean cold OS caches.
+          # Three pairs per package, alternating order across pairs. Fresh then same-profile warm.
+          # Each run stays open for 15 seconds after the common first-paint marker.
+          function Marker($lines, $pattern) {
+            $line = $lines | Where-Object { $_ -match $pattern } | Select-Object -First 1
+            if ($line -and $line -match '^(\S+) ') { return [DateTimeOffset]::Parse($Matches[1]) }
+            return $null
+          }
+          function Delta($start, $end) {
+            if ($null -eq $start -or $null -eq $end) { return $null }
+            return [math]::Round(($end - $start).TotalMilliseconds)
+          }
+          foreach ($package in @('unpacked','portable')) {
+            foreach ($pair in 1,2,3) {
+              $order = if ($pair % 2 -eq 1) { @('baseline','candidate') } else { @('candidate','baseline') }
+              foreach ($phase in @('fresh','warm')) {
+                foreach ($variant in $order) {
+                  $id = "$package-$pair-$variant-$phase"
+                  $profile = Join-Path $env:RUNNER_TEMP "TuberX-bench-$package-$pair-$variant"
+                  New-Item -ItemType Directory -Force $profile | Out-Null
+                  $env:TUBERX_USER_DATA = $profile
+                  if ($phase -eq 'fresh') {
+                    @{settings=@{settingsVersion=14;autoUpdateEngine=$false;updateCheckEvery='never';destination=(Join-Path $profile 'downloads')}} |
+                      ConvertTo-Json -Depth 4 | Set-Content (Join-Path $profile 'settings.json')
+                  }
+                  $exe = if ($package -eq 'unpacked') { (Resolve-Path "$variant/release/win-unpacked/TuberX.exe").Path } else { (Get-ChildItem "$variant/release/*Portable*.exe" | Select-Object -First 1).FullName }
+                  $log = Join-Path $profile 'logs/engine.log'
+                  if (Test-Path $log) { Remove-Item $log }
+                  $wall = [DateTimeOffset]::UtcNow
+                  $sw = [Diagnostics.Stopwatch]::StartNew()
+                  $p = Start-Process -FilePath $exe -PassThru
+                  $observed = $null
+                  $pattern = if ($variant -eq 'baseline') { '\[app\] first paint \(' } else { '\[app\] ready-to-show \(' }
+                  try {
+                    while ($sw.Elapsed.TotalSeconds -lt 120) {
+                      if (Test-Path $log) {
+                        $lines = @(Get-Content $log -ErrorAction SilentlyContinue)
+                        if ($lines -match $pattern) { $observed = [int]$sw.ElapsedMilliseconds; break }
+                      }
+                      Start-Sleep -Milliseconds 100
+                    }
+                    if ($null -ne $observed) { Start-Sleep -Seconds 15 }
+                  } finally {
+                    Get-Process -Name TuberX -ErrorAction SilentlyContinue | ForEach-Object { if ($_.MainWindowHandle -ne 0) { [void]$_.CloseMainWindow() } }
+                    Start-Sleep -Seconds 2
+                    if (!$p.HasExited) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
+                    Get-Process -Name TuberX -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+                    $lines = @()
+                    if (Test-Path $log) { $lines = @(Get-Content $log); Copy-Item $log "benchmark/$id-engine.log" }
+                    $launch = Marker $lines '\[app\] launch '
+                    $shown = Marker $lines '\[app\] window shown:'
+                    $paint = Marker $lines $pattern
+                    $shell = Marker $lines '\[app\] renderer shell mounted'
+                    $frame = Marker $lines '\[app\] renderer frame opportunity'
+                    $entry = [pscustomobject]@{
+                      variant=$variant;package=$package;pair=$pair;profile=$phase
+                      launch_to_log_ms=(Delta $wall $launch)
+                      launch_to_show_log_ms=(Delta $wall $shown)
+                      launch_to_paint_log_ms=(Delta $wall $paint)
+                      electron_to_show_log_ms=(Delta $launch $shown)
+                      electron_to_paint_log_ms=(Delta $launch $paint)
+                      electron_to_shell_ms=(Delta $launch $shell)
+                      electron_to_frame_ms=(Delta $launch $frame)
+                      poll_observed_paint_ms=$observed
+                      completed_version_probes=@($lines | Where-Object { $_ -match '\[tools\].*(checked in|check failed| in \d+ ms)' }).Count
+                      main_thread_stalls=@($lines | Where-Object { $_ -match 'main thread stalled' }).Count
+                      fatal_events=@($lines | Where-Object { $_ -match 'uncaught:|renderer gone:|GPU process gone:|page failed to load:' }).Count
+                    }
+                    $results.Add($entry)
+                    ConvertTo-Json -InputObject @($results.ToArray()) -Depth 5 | Set-Content benchmark/startup-results.json
+                    $entry | ConvertTo-Json -Compress | Write-Host
+                  }
+                }
+              }
+            }
+          }
+          $results | Export-Csv benchmark/startup-results.csv -NoTypeInformation
+          $summary = foreach ($group in ($results | Group-Object variant,package,profile)) {
+            $valid = @($group.Group | Where-Object { $null -ne $_.electron_to_paint_log_ms })
+            $total = @($valid | ForEach-Object { $_.launch_to_paint_log_ms } | Sort-Object)
+            $internal = @($valid | ForEach-Object { $_.electron_to_paint_log_ms } | Sort-Object)
+            [pscustomobject]@{
+              group=$group.Name;valid=$valid.Count;attempted=$group.Count
+              median_total_ms=if($valid.Count -eq 3){$total[1]}else{$null}
+              median_electron_ms=if($valid.Count -eq 3){$internal[1]}else{$null}
+              completed_probes=($group.Group | Measure-Object completed_version_probes -Sum).Sum
+              stalls=($group.Group | Measure-Object main_thread_stalls -Sum).Sum
+            }
+          }
+          $summary | Format-Table -AutoSize | Out-String -Width 200 | Tee-Object -FilePath benchmark/summary.txt
+          if (@($results | Where-Object { $null -eq $_.electron_to_paint_log_ms -or $_.fatal_events -gt 0 }).Count -gt 0) { throw 'Missing first-paint markers or fatal events; inspect report' }
+      - name: Upload benchmark data
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: TuberX-original-vs-V2-benchmark
+          path: benchmark/
+          if-no-files-found: warn
+          retention-days: 7
