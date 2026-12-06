@@ -24,6 +24,12 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: latest
+      - name: Initialize diagnostic report
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force benchmark | Out-Null
+          "Baseline: $(git -C baseline rev-parse HEAD)" | Set-Content benchmark/build-info.txt
+          "Candidate: $(git -C candidate rev-parse HEAD)" | Add-Content benchmark/build-info.txt
       - name: Fetch identical external resources once
         shell: pwsh
         working-directory: candidate
@@ -33,9 +39,16 @@ jobs:
           bun install --frozen-lockfile
           bun scripts/fetch-tools.ts win32
           bun scripts/fetch-pot.ts
-          Copy-Item resources/bin ../baseline/resources/ -Recurse -Force
-          Copy-Item resources/pot ../baseline/resources/ -Recurse -Force
-          if (!(Test-Path ../baseline/resources/bin/win32/yt-dlp/yt-dlp.exe)) { throw 'Baseline resource copy failed' }
+          $baselineResources = Join-Path (Resolve-Path ../baseline).Path 'resources'
+          foreach ($dir in @('bin','pot')) {
+            $src = (Resolve-Path "resources/$dir").Path
+            $dst = Join-Path $baselineResources $dir
+            New-Item -ItemType Directory -Force $dst | Out-Null
+            Copy-Item -Path (Join-Path $src '*') -Destination $dst -Recurse -Force -ErrorAction Stop
+          }
+          foreach ($file in @('bin/win32/yt-dlp/yt-dlp.exe','bin/win32/ffmpeg.exe','pot/plugins/bgutil-ytdlp-pot-provider.zip','pot/node_modules-win32/canvas/build/Release/canvas.node')) {
+            if (!(Test-Path (Join-Path $baselineResources $file))) { throw "Baseline resource copy failed: $file" }
+          }
       - name: Build original and V2 with identical packaging targets
         shell: pwsh
         run: |
@@ -169,7 +182,7 @@ jobs:
           if (@($results | Where-Object { $null -eq $_.electron_to_paint_log_ms -or $_.fatal_events -gt 0 }).Count -gt 0) { throw 'Missing first-paint markers or fatal events; inspect report' }
       - name: Upload benchmark data
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: TuberX-original-vs-V2-benchmark
           path: benchmark/
