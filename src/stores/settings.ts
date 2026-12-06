@@ -44,9 +44,20 @@ export const useSettingsStore = defineStore('settings', () => {
     await update({ destination: path })
   }
 
-  async function refreshTools(): Promise<void> {
-    const next = await guard(() => window.tuberx.tools.status())
-    if (next) tools.value = next
+  let toolsRequest = 0
+  const toolsVerifying = ref(false)
+  async function refreshTools(verify = false): Promise<void> {
+    const request = ++toolsRequest
+    if (verify) toolsVerifying.value = true
+    try {
+      const next = await guard(() => verify ? window.tuberx.tools.verify() : window.tuberx.tools.status())
+      if (next && request === toolsRequest) tools.value = next
+    } finally {
+      if (verify) {
+        toolsVerifying.value = false
+        if (request !== toolsRequest) void refreshTools()
+      }
+    }
   }
 
   async function loadUpdate(): Promise<void> {
@@ -119,6 +130,7 @@ export const useSettingsStore = defineStore('settings', () => {
     setLoginPassword,
     settings,
     tools,
+    toolsVerifying,
     loaded,
     engineUpdating,
     engineResult,

@@ -1,11 +1,12 @@
 import './userData' // must stay the first import: fixes the data folder before any store is constructed
-import { app, BrowserWindow, dialog, Menu, Notification, screen, shell } from 'electron'
+import { app, BrowserWindow, dialog, ipcMain, Menu, Notification, screen, shell } from 'electron'
 import Store from 'electron-store'
 import { join } from 'node:path'
-import { existsSync, mkdirSync } from 'node:fs'
+import { mkdir } from 'node:fs/promises'
 import { parseDeepLink } from '../shared/urls'
 import { TuberDb } from './db/database'
-import { checkAllTools, holdToolStartsUntil } from './engine/tools'
+import { inspectAllTools } from './engine/tools'
+import { startupTasks } from './engine/startupTasks'
 import { removeLegacySingleFileEngine, updateEngine } from './engine/updater'
 import { registerIpc, send, schedulePowerAction } from './ipc/handlers'
 import { setPotReachable } from './engine/ytdlp'
@@ -25,6 +26,9 @@ let win: BrowserWindow | null = null
 let db: TuberDb | null = null
 let queue: QueueManager | null = null
 const pendingLinks: { url: string; later: boolean }[] = []
+let rendererReady = false
+let rendererFallback: ReturnType<typeof setTimeout> | undefined
+let initialized = false
 
 // ---- single instance + deep links (tuberx:// and tuberxlater://) ----
 if (!app.requestSingleInstanceLock()) {
@@ -60,7 +64,7 @@ function handleArgv(argv: string[]) {
 function deliverLink(raw: string) {
   const link = parseDeepLink(raw)
   if (!link) return
-  if (win && win.webContents.isLoading() === false) send('url:incoming', link)
+  if (win && rendererReady && !win.webContents.isLoading()) send('url:incoming', link)
   else pendingLinks.push(link)
 }
 
@@ -74,14 +78,14 @@ const windowStore = new Store<{ bounds?: { x: number; y: number; width: number; 
 
 // ---- startup resilience (issue #5: "click, no reaction" on Windows) ----
 engineLog('app', `launch ${app.getVersion()} electron ${process.versions.electron} ${process.platform}-${process.arch} packaged=${app.isPackaged}`)
-const launchedAt = Date.now()
-const sinceLaunch = () => `+${((Date.now() - launchedAt) / 1000).toFixed(1)} s`
+const launchedAt = performance.now()
+const sinceLaunch = () => `+${((performance.now() - launchedAt) / 1000).toFixed(1)} s`
 // For the next slow-start report: a stalled main thread (the window cannot move or answer) shows up as a gap.
 {
-  let last = Date.now()
+  let last = performance.now()
   const tick = setInterval(() => {
-    const now = Date.now()
-    if (now - last > 1250) engineLog('app', `main thread stalled ${now - last - 250} ms (${sinceLaunch()})`)
+    const now = performance.now()
+    if (now - last > 1250) engineLog('app', `main thread stalled ${Math.round(now - last - 250)} ms (${sinceLaunch()})`)
     last = now
   }, 250)
   setTimeout(() => clearInterval(tick), 60_000)
@@ -122,7 +126,8 @@ function restoredBounds(): { x?: number; y?: number; width: number; height: numb
   return { ...saved, width: Math.max(MIN_BOUNDS.width, saved.width), height: Math.max(MIN_BOUNDS.height, saved.height) }
 }
 
-function createWindow() {
+function createWindow(load = initialized) {
+  rendererReady = false
   const bounds = restoredBounds()
   win = new BrowserWindow({
     ...bounds,
@@ -150,28 +155,20 @@ function createWindow() {
     if (/^https?:\/\//.test(url)) void shell.openExternal(url)
     return { action: 'deny' }
   })
+  win.webContents.on('did-start-loading', () => { rendererReady = false })
   win.webContents.on('did-finish-load', () => {
-    for (const l of pendingLinks.splice(0)) send('url:incoming', l)
+    engineLog('app', `renderer loaded (${sinceLaunch()})`)
+    if (rendererReady) for (const l of pendingLinks.splice(0)) send('url:incoming', l)
   })
-  // Never leave the user with a running process and no window: it is shown as soon as it exists.
+  // Show the shell before initializing database/queue services; the renderer loads after IPC is registered.
   const w = win
   const showAnyway = (why: string) => {
     if (!w || w.isDestroyed() || w.isVisible()) return
-    engineLog('app', `window shown: ${why} (${sinceLaunch()})`)
-    if (getSettings().startMaximized) w.maximize() // maximize() also shows it
+    if (getSettings().startMaximized) w.maximize()
     w.show()
+    engineLog('app', `window shown: ${why} (${sinceLaunch()})`)
   }
-  // Tools that must be started wait for the first paint (or 10 s if it never comes).
-  holdToolStartsUntil(
-    new Promise<void>((resolve) => {
-      const fallback = setTimeout(resolve, 10_000)
-      w.once('ready-to-show', () => {
-        engineLog('app', `first paint (${sinceLaunch()})`)
-        clearTimeout(fallback)
-        resolve()
-      })
-    }),
-  )
+  w.once('ready-to-show', () => engineLog('app', `ready-to-show (${sinceLaunch()})`))
   w.webContents.on('did-fail-load', (_e, code, desc, url, isMainFrame) => {
     if (!isMainFrame || code === -3) return // -3: aborted by a newer navigation
     engineLog('app', `page failed to load: ${code} ${desc} ${url}`)
@@ -191,12 +188,8 @@ function createWindow() {
     else showAnyway('renderer keeps crashing')
   })
   w.on('unresponsive', () => engineLog('app', 'window unresponsive'))
-  if (isDev) {
-    void win.loadURL(process.env.VITE_DEV_SERVER_URL!)
-  } else {
-    void win.loadFile(join(__dirname, '../dist/index.html'))
-  }
   showAnyway('created')
+  if (load) loadInterface(w)
   const saveBounds = () => {
     if (!win || win.isMinimized() || win.isFullScreen()) return
     windowStore.set('bounds', win.getNormalBounds())
@@ -204,23 +197,66 @@ function createWindow() {
   win.on('resize', saveBounds)
   win.on('move', saveBounds)
   win.on('close', saveBounds)
-  win.on('closed', () => (win = null))
+  win.on('closed', () => {
+    if (win === w) {
+      if (rendererFallback) clearTimeout(rendererFallback)
+      win = null; rendererReady = false
+    }
+  })
+}
+
+function loadInterface(w: BrowserWindow) {
+  if (w.isDestroyed()) return
+  if (rendererFallback) clearTimeout(rendererFallback)
+  rendererFallback = setTimeout(() => {
+    if (rendererReady) {
+      engineLog('app', `renderer paint signal timeout; releasing background tasks after mount (${sinceLaunch()})`)
+      startupTasks.open()
+    } else engineLog('app', `renderer-ready timeout; automatic tasks still deferred (${sinceLaunch()})`)
+  }, 10_000)
+  if (isDev) void w.loadURL(process.env.VITE_DEV_SERVER_URL!)
+  else void w.loadFile(join(__dirname, '../dist/index.html'))
 }
 
 app.whenReady().then(async () => {
   engineLog('app', `ready (${sinceLaunch()})`)
-  const settings = getSettings()
-  if (!existsSync(settings.destination)) {
-    try {
-      mkdirSync(settings.destination, { recursive: true })
-    } catch {
-      /* picked later */
+  startupTasks.setErrorReporter(error => engineLog('app', `background task failed: ${String(error)}`))
+  ipcMain.handle('app:rendererReady', (event, painted = false) => {
+    if (!win || event.sender !== win.webContents || event.senderFrame !== win.webContents.mainFrame || startupTasks.isClosed) return
+    if (!rendererReady) {
+      rendererReady = true
+      engineLog('app', `renderer shell mounted (${sinceLaunch()})`)
+      for (const l of pendingLinks.splice(0)) send('url:incoming', l)
+      // A mounted renderer may be minimized, so animation frames are not guaranteed.
+      if (rendererFallback) clearTimeout(rendererFallback)
+      rendererFallback = setTimeout(() => {
+        if (rendererReady && !startupTasks.isClosed) {
+          engineLog('app', `renderer paint signal timeout after mount (${sinceLaunch()})`)
+          startupTasks.open()
+        }
+      }, 10_000)
     }
-  }
+    if (painted === true) {
+      if (rendererFallback) clearTimeout(rendererFallback)
+      engineLog('app', `renderer frame opportunity (${sinceLaunch()})`)
+      startupTasks.open()
+    }
+  })
+  if (!win) createWindow(false)
+  await new Promise<void>(resolve => setImmediate(resolve))
+  if (!win || startupTasks.isClosed) return
+  const settings = getSettings()
+  startupTasks.schedule(async () => {
+    try { await mkdir(settings.destination, { recursive: true }) } catch { /* picked later */ }
+  }, 2)
   serveMedia()
   removeLegacySingleFileEngine()
+  const dbStarted = performance.now()
   db = new TuberDb()
+  engineLog('app', `database initialized in ${Math.round(performance.now() - dbStarted)} ms`)
+  const queueStarted = performance.now()
   queue = new QueueManager(db, getSettings)
+  engineLog('app', `queue restored in ${Math.round(performance.now() - queueStarted)} ms`)
   queue.on('completed', (row) => {
     if (getSettings().notifyOnComplete && Notification.isSupported()) {
       const n = new Notification({ title: tm('notify.downloadComplete'), body: row.media?.title ?? row.url })
@@ -238,9 +274,12 @@ app.whenReady().then(async () => {
     else if (action === 'sleep' || action === 'shutdown') schedulePowerAction(action)
   })
   registerIpc(queue, db)
-  createWindow()
+  initialized = true
+  if (win) loadInterface(win)
+  else createWindow()
   setUpdateBusyCheck(() => queue?.busy ?? false)
-  cleanupPortableUpdate()
+  startupTasks.setCanStart(() => !queue?.hasActiveOperations)
+  startupTasks.schedule(cleanupPortableUpdate, 2)
   scheduleUpdateChecks()
   handleArgv(process.argv)
 
@@ -255,29 +294,32 @@ app.whenReady().then(async () => {
     })
     .catch(() => setPotReachable(false))
 
-  // Tool health + engine self-update, off the critical path. Versions are remembered while the files are
-  // unchanged, so a normal launch starts no tool here (see engine/toolCache.ts); one that must run waits
-  // for the window's first paint.
-  void checkAllTools().then((status) => {
+  // No executable probes here. Report missing tools, resume restored rows and check updates after readiness.
+  startupTasks.schedule(() => {
+    const status = inspectAllTools()
     send('tools:status', status)
-    const missing = status.filter((s) => !s.ok && (s.name === 'yt-dlp' || s.name === 'ffmpeg'))
-    if (missing.length)
-      send('toast', { kind: 'error', message: tm('toast.missingTools', { names: missing.map((m) => m.name).join(', ') }) })
-  })
-  if (getSettings().autoUpdateEngine) {
-    setTimeout(() => {
-      updateEngine()
-        .then((r) => r.updated && send('engine:updated', { to: r.version }))
-        .catch(() => {})
-    }, 5000)
-  }
+    const missing = status.filter(s => !s.ok && !s.path && (s.name === 'yt-dlp' || s.name === 'ffmpeg'))
+    if (missing.length) send('toast', { kind: 'error', message: tm('toast.missingTools', { names: missing.map(m => m.name).join(', ') }) })
+  }, 0)
+  queue.resumeUnfinishedMetadata()
+  startupTasks.schedule(async () => {
+    if (!getSettings().autoUpdateEngine) return
+    const r = await updateEngine()
+    if (r.updated) send('engine:updated', { to: r.version })
+  }, 0, 5000)
 })
 
+app.on('before-quit', () => {
+  startupTasks.close()
+  queue?.shutdown()
+})
 app.on('window-all-closed', () => {
-  queue?.cancelAll()
-  db?.close()
+  if (rendererFallback) clearTimeout(rendererFallback)
+  startupTasks.close()
+  queue?.shutdown()
   app.quit()
 })
+app.on('will-quit', () => { db?.close(); db = null })
 app.on('activate', () => {
   if (BrowserWindow.getAllWindows().length === 0) createWindow()
 })

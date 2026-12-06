@@ -10,6 +10,7 @@ import { engineLog } from './queue/manager'
 import { tm } from './i18n'
 import { run } from './engine/run'
 import { sysTool } from './engine/systools'
+import { startupTasks } from './engine/startupTasks'
 import { installMode, isDeveloperIdSigned, parkedExePath, portableAssets, verifyReleaseFile, type InstallMode, type ReleaseAsset } from './updatePlan'
 
 /**
@@ -331,20 +332,30 @@ export function cleanupPortableUpdate(): void {
  * Launch-time check 15 s after the window is up (unless the setting is "never"), then on the chosen
  * interval. Called again whenever the setting changes, so a new schedule takes effect at once.
  */
+let launchScheduleGeneration = 0
 export function scheduleUpdateChecks(launch = true): void {
+  const generation = ++launchScheduleGeneration
   if (timer) clearInterval(timer)
   timer = undefined
   const every = getSettings().updateCheckEvery
   const interval = UPDATE_CHECK_MS[every] ?? 0
-  if (launch && every !== 'never') setTimeout(() => void checkForUpdate(false), 15_000)
-  if (interval > 0) timer = setInterval(() => void checkForUpdate(false), interval)
+  const automatic = (delay = 0) => startupTasks.schedule(() => {
+    if (generation === launchScheduleGeneration && getSettings().updateCheckEvery !== 'never') return checkForUpdate(false)
+  }, 2, delay, `app-update:${generation}`)
+  if (launch && every !== 'never') automatic(15_000)
+  if (interval > 0) timer = setInterval(() => automatic(), interval)
   engineLog('update', `schedule: ${every}${interval ? ` (every ${Math.round(interval / 60000)} min)` : ''}`)
   if (!resumeHooked) {
     resumeHooked = true
     // A laptop asleep for the night should not wait another full interval after it wakes.
     powerMonitor.on('resume', () => {
       const ms = UPDATE_CHECK_MS[getSettings().updateCheckEvery] ?? 0
-      if (ms > 0 && Date.now() - lastCheckAt > ms) void checkForUpdate(false)
+      if (ms > 0 && Date.now() - lastCheckAt > ms) {
+        const generation = launchScheduleGeneration
+        startupTasks.schedule(() => {
+          if (generation === launchScheduleGeneration && getSettings().updateCheckEvery !== 'never') return checkForUpdate(false)
+        }, 2, 0, `app-update:${generation}`)
+      }
     })
   }
 }

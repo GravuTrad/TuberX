@@ -1,99 +1,155 @@
 import type { ToolStatus } from '../../shared/types'
 import { potDir, resolveTool, TOOL_NAMES, type ToolName } from './paths'
-import { existsSync, statSync } from 'node:fs'
+import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import Store from 'electron-store'
 import { run } from './run'
 import { tm } from '../i18n'
 import { engineLog } from './log'
-import { cachedVersion, type CachedTool, type ToolFingerprint } from './toolCache'
+import { cachedVersion, sameFile, type CachedTool, type ToolFingerprint } from './toolCache'
+import { fingerprint } from './toolIdentity'
+import { observedSuccess, forgetSuccess, observeToolSuccess } from './toolRuntime'
+import { bundledVersion, confirmedBundledVersion } from './bundledManifest'
+import { ProbeQueue } from './probeQueue'
+import { startupTasks } from './startupTasks'
 
 type CheckedTool = Exclude<ToolName, 'pot-helper'>
-
 const VERSION_ARGS: Record<CheckedTool, string[]> = {
-  'yt-dlp': ['--version'],
-  ffmpeg: ['-version'],
-  aria2c: ['--version'],
-  deno: ['--version'],
+  'yt-dlp': ['--version'], ffmpeg: ['-version'], aria2c: ['--version'], deno: ['--version'],
 }
-
-// Only remembered versions live here: a damaged file is dropped and every tool is simply checked again.
 let store: Store<Partial<Record<CheckedTool, CachedTool>>> | null = null
-function cache() {
-  return (store ??= new Store<Partial<Record<CheckedTool, CachedTool>>>({ name: 'tool-versions', clearInvalidConfig: true }))
+const cache = () => (store ??= new Store<Partial<Record<CheckedTool, CachedTool>>>({ name: 'tool-versions', clearInvalidConfig: true }))
+const remembered = new Map<CheckedTool, CachedTool | null>()
+const failures = new Map<CheckedTool, { identity: ToolFingerprint; error: string }>()
+const probes = new ProbeQueue<string, ToolStatus | null>()
+function current(name: CheckedTool): ToolFingerprint | null {
+  const path = resolveTool(name)
+  return path ? fingerprint(path) : null
 }
-
-function fingerprint(path: string): ToolFingerprint | null {
+function unchanged(name: CheckedTool, before: ToolFingerprint): boolean {
+  const after = current(name)
+  return !!after && sameFile(before, after)
+}
+function readVersion(name: CheckedTool, identity: ToolFingerprint): string | null {
+  if (remembered.has(name)) return cachedVersion(remembered.get(name) ?? undefined, identity)
   try {
-    const s = statSync(path)
-    return { path, size: s.size, mtimeMs: s.mtimeMs }
-  } catch {
+    const entry = cache().get(name)
+    remembered.set(name, entry ?? null)
+    return cachedVersion(entry, identity)
+  } catch (e) {
+    engineLog('tools', `cache read failed: ${(e as Error).message}`)
+    remembered.set(name, null)
     return null
   }
 }
-
+function remember(name: CheckedTool, entry: CachedTool): void {
+  remembered.set(name, entry)
+  failures.delete(name)
+  try { cache().set(name, entry) } catch (e) { engineLog('tools', `cache write failed: ${(e as Error).message}`) }
+}
+function fail(name: CheckedTool, identity: ToolFingerprint, error: string): void {
+  remembered.set(name, null)
+  failures.set(name, { identity, error })
+  forgetSuccess(identity.path)
+  try { cache().delete(name) } catch (e) { engineLog('tools', `cache delete failed: ${(e as Error).message}`) }
+}
+export function rememberInstalledVersion(name: CheckedTool, validated: ToolFingerprint | null, version: string): void {
+  const now = current(name)
+  if (now && validated && sameFile(now, validated) && version) remember(name, { ...now, version })
+}
 function parseVersion(name: CheckedTool, out: string): string | undefined {
   const first = out.split(/\r?\n/)[0] ?? ''
   switch (name) {
-    case 'yt-dlp':
-      return first.trim() || undefined
-    case 'ffmpeg':
-      return first.match(/version\s+(\S+)/)?.[1]?.replace(/-https?:.*$/, '') // builder URL suffix is noise
-    case 'aria2c':
-      return first.match(/version\s+(\S+)/)?.[1]
-    case 'deno':
-      return first.match(/deno\s+(\S+)/)?.[1]
+    case 'yt-dlp': return first.trim() || undefined
+    case 'ffmpeg': return first.match(/version\s+(\S+)/)?.[1]?.replace(/-https?:.*$/, '')
+    case 'aria2c': return first.match(/version\s+(\S+)/)?.[1]
+    case 'deno': return first.match(/deno\s+(\S+)/)?.[1]
   }
 }
-
-// Starting a tool waits for this: main opens it after the window's first paint, so a check that has to run
-// (first launch, or after an update replaced a tool) never competes with drawing the window.
-let startupGate: Promise<void> = Promise.resolve()
-export function holdToolStartsUntil(gate: Promise<void>): void {
-  startupGate = gate
+function missing(name: CheckedTool): ToolStatus {
+  return { name, path: '', ok: false, error: tm('tool.notFound') }
 }
-
-/**
- * A tool's health. Uses the remembered version when the file is unchanged since the last good check, so a
- * normal launch starts no tool at all; `fresh` always starts it.
- */
+/** An inexpensive snapshot: existence, advisory version, and evidence of successful execution are separate. */
+export function inspectTool(name: CheckedTool): ToolStatus {
+  const now = current(name)
+  if (!now) return missing(name)
+  const version = readVersion(name, now)
+  const success = observedSuccess(now)
+  const failed = failures.get(name)
+  if (!success && failed && sameFile(failed.identity, now)) return { name, path: now.path, ok: false, error: failed.error }
+  return { name, path: now.path, version: version ?? bundledVersion(name, now), ok: true,
+    verification: success ? 'verified' : version && remembered.get(name)?.source !== 'manifest' ? 'previous' : 'unverified' }
+}
+/** Only the updater needs confirmed version data without a current execution. Never use an advisory version for it. */
+export async function knownToolVersion(name: CheckedTool): Promise<string | null> {
+  const now = current(name)
+  if (!now) return null
+  const remembered = readVersion(name, now)
+  if (remembered) return remembered
+  const failed = failures.get(name)
+  if (failed && sameFile(failed.identity, now)) return null
+  const version = await confirmedBundledVersion(name, now)
+  if (version && unchanged(name, now)) {
+    // A real probe may have completed while the hash was being read. Prefer its result.
+    const latestFailure = failures.get(name)
+    if (latestFailure && sameFile(latestFailure.identity, now)) return null
+    const latestVersion = readVersion(name, now)
+    if (latestVersion) return latestVersion
+    remember(name, { ...now, version, source: 'manifest' })
+    return version
+  }
+  return null
+}
+/** Explicit diagnostics share real probes by identity and run one at a time. No aggregate single-flight. */
 export async function checkTool(name: CheckedTool, fresh = false): Promise<ToolStatus> {
-  const path = resolveTool(name)
-  if (!path) return { name, path: '', ok: false, error: tm('tool.notFound') }
-  const before = fingerprint(path)
-  if (!fresh) {
-    const version = cachedVersion(cache().get(name), before)
-    if (version) return { name, path, version, ok: true }
+  for (let attempt = 0; attempt < 3 && !startupTasks.isClosed; attempt++) {
+    const now = current(name)
+    if (!now) return missing(name)
+    if (!fresh) {
+      const status = inspectTool(name)
+      if (status.ok && status.version && status.verification !== 'unverified') return status
+    }
+    const result = await probes.run(JSON.stringify([name, now]), async () => {
+      // Automatic callers are already gated by StartupTasks; an explicit user diagnostic need not wait.
+      if (startupTasks.isClosed) return null
+      if (!unchanged(name, now)) return null
+      const started = performance.now()
+      let version: string | undefined
+      let error: string | undefined
+      try {
+        const proc = run(now.path, VERSION_ARGS[name], { timeoutMs: name === 'yt-dlp' ? 90000 : 15000, signal: startupTasks.signal })
+        const spawnMs = performance.now() - started
+        if (spawnMs > 250) engineLog('tools', `${name} spawn returned in ${Math.round(spawnMs)} ms`)
+        const res = await proc.done
+        version = parseVersion(name, res.stdout || res.stderr)
+        if (res.code !== 0) error = tm('error.exitCode', { code: res.code ?? '?' })
+        else if (!version) { error = tm('error.generic'); engineLog('tools', `${name}: unrecognized version output`) }
+      } catch (e) { error = (e as Error).message }
+      engineLog('tools', `${name} ${error ? `check failed: ${error}` : version} in ${Math.round(performance.now() - started)} ms`)
+      if (startupTasks.isClosed || !unchanged(name, now)) return null
+      if (error || !version) {
+        const message = error || tm('error.exitCode', { code: '?' })
+        fail(name, now, message)
+        return { name, path: now.path, ok: false, error: message } as ToolStatus
+      }
+      observeToolSuccess(now)
+      remember(name, { ...now, version })
+      return { name, path: now.path, version, ok: true, verification: 'verified' } as ToolStatus
+    })
+    if (result && unchanged(name, now)) return result
   }
-  await startupGate
-  const started = Date.now()
-  try {
-    const { done } = run(path, VERSION_ARGS[name], { timeoutMs: name === 'yt-dlp' ? 90000 : 15000 })
-    const res = await done
-    const version = parseVersion(name, res.stdout || res.stderr)
-    const ok = res.code === 0 && !!version
-    engineLog('tools', `${name} ${version ?? '?'} checked in ${Date.now() - started} ms`)
-    if (ok && before && version) cache().set(name, { ...before, version })
-    return { name, path, version, ok, error: res.code === 0 ? undefined : tm('error.exitCode', { code: res.code ?? '?' }) }
-  } catch (e) {
-    engineLog('tools', `${name} check failed after ${Date.now() - started} ms: ${(e as Error).message}`)
-    return { name, path, ok: false, error: (e as Error).message }
-  }
+  // Multiple replacements during a check: never publish the retired generation as current.
+  return inspectTool(name)
 }
-
-let inFlight: Promise<ToolStatus[]> | null = null
-
-/**
- * All tools, one at a time. Startup and the window's first render both ask; they share one pass. Checks that
- * do have to start a tool run in sequence, so each antivirus scan holds the app for one file, not four at once.
- */
-export function checkAllTools(fresh = false): Promise<ToolStatus[]> {
-  return (inFlight ??= (async () => {
-    const tools: ToolStatus[] = []
-    for (const name of TOOL_NAMES) tools.push(await checkTool(name, fresh))
-    const pot = potDir()
-    const ok = !!pot && existsSync(join(pot, 'plugins', 'bgutil-ytdlp-pot-provider.zip')) && existsSync(join(pot, 'server', 'node_modules', 'canvas'))
-    tools.push({ name: 'pot-helper', path: pot ?? '', version: ok ? 'bgutil 1.3.2' : undefined, ok, error: ok ? undefined : tm('tool.notBundled') })
-    return tools
-  })().finally(() => (inFlight = null)))
+function potStatus(): ToolStatus {
+  const pot = potDir()
+  const ok = !!pot && existsSync(join(pot, 'plugins', 'bgutil-ytdlp-pot-provider.zip')) && existsSync(join(pot, 'server', 'node_modules', 'canvas'))
+  return { name: 'pot-helper', path: pot ?? '', version: ok ? 'bgutil 1.3.2' : undefined, ok,
+    verification: ok ? 'unverified' : undefined, error: ok ? undefined : tm('tool.notBundled') }
+}
+export function inspectAllTools(): ToolStatus[] { return [...TOOL_NAMES.map(inspectTool), potStatus()] }
+export async function checkAllTools(fresh = true): Promise<ToolStatus[]> {
+  await Promise.all(TOOL_NAMES.map(name => checkTool(name, fresh)))
+  // Take a fresh snapshot after the last probe; an update may have retired an earlier result.
+  return inspectAllTools()
 }

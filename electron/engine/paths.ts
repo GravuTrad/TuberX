@@ -3,6 +3,7 @@ import { existsSync } from 'node:fs'
 import { join, dirname, isAbsolute } from 'node:path'
 import { delimiter } from 'node:path'
 import type { ToolStatus } from '../../shared/types'
+import { generationCandidates } from './engineGeneration'
 
 export type ToolName = ToolStatus['name']
 const TOOLS: Exclude<ToolName, 'pot-helper'>[] = ['yt-dlp', 'ffmpeg', 'aria2c', 'deno']
@@ -60,7 +61,7 @@ function findOnPath(name: string): string | null {
  */
 export function resolveTool(name: Exclude<ToolName, 'pot-helper'>): string | null {
   const file = name + EXE
-  const candidates: string[] = []
+  const candidates: string[] = name === 'yt-dlp' ? generationCandidates(userBinDir(), file) : []
   for (const dir of [userBinDir(), bundledBinDir()]) {
     if (name === 'yt-dlp') candidates.push(join(dir, 'yt-dlp', file)) // onedir layout: yt-dlp/yt-dlp(.exe) + _internal
     candidates.push(join(dir, file))

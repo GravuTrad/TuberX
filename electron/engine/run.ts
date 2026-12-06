@@ -1,6 +1,7 @@
 import { spawn, type ChildProcess } from 'node:child_process'
 import { delimiter, isAbsolute } from 'node:path'
 import { sysTool } from './systools'
+import { observeToolStart, observeToolSuccess } from './toolRuntime'
 
 export interface RunResult {
   code: number | null
@@ -68,9 +69,11 @@ function sig(pid: number, signal: NodeJS.Signals): void {
  */
 export function run(cmd: string, args: string[], opts: RunOptions = {}): { child: ChildProcess; done: Promise<RunResult> } {
   if (!isAbsolute(cmd)) throw new Error(`refusing to run a command that is not an absolute path: ${cmd}`)
+  if (opts.signal?.aborted) throw new Error('cancelled')
   // Tools that yt-dlp looks up by name (aria2c, deno, ffmpeg) must be on PATH; prepend our bin dirs.
   const extraPath = (opts.pathPrepend ?? []).filter(Boolean).join(delimiter)
   const PATH = extraPath ? `${extraPath}${delimiter}${process.env.PATH ?? ''}` : process.env.PATH
+  const observed = observeToolStart(cmd)
   const child = spawn(cmd, args, {
     cwd: opts.cwd,
     shell: false,
@@ -112,11 +115,13 @@ export function run(cmd: string, args: string[], opts: RunOptions = {}): { child
       if (idle) clearInterval(idle)
       if (giveUp) clearTimeout(giveUp)
       opts.signal?.removeEventListener('abort', onAbort)
+      if (r.code === 0 && !killing && !opts.signal?.aborted) observeToolSuccess(observed)
       resolve(r)
     }
     // A kill must always end the run. Tree kill first; if the process is still there after 5 s, a hard
     // kill of the parent and the run is declared over (an orphaned aria2c or ffmpeg cannot hold the UI).
     const kill = () => {
+      if (killing || settled) return
       killing = true
       killTree(child)
       if (!giveUp)
@@ -148,6 +153,7 @@ export function run(cmd: string, args: string[], opts: RunOptions = {}): { child
       if (timer) clearTimeout(timer)
       if (idle) clearInterval(idle)
       if (giveUp) clearTimeout(giveUp)
+      opts.signal?.removeEventListener('abort', onAbort)
       reject(err)
     })
     // After a kill, the parent's exit is enough: a surviving grandchild still holding the pipes must

@@ -58,9 +58,14 @@ const rateLimit = ref(store.settings.rateLimitKbps)
 const encoders = ref<{ h264: string | null; h265: string | null }>({ h264: null, h265: null })
 /** The codec hint split around the bolded encoder name. */
 const codecHintParts = computed(() => tSplit('settings.output.codecHint', 'encoder'))
-onMounted(() => {
-  void guard(() => window.tuberx.tools.encoders()).then((e) => e && (encoders.value = e))
-})
+watch(() => store.settings.videoCodec, (codec) => {
+  encoders.value = { h264: null, h265: null }
+  if (codec === 'auto') return
+  const requested = codec
+  void guard(() => window.tuberx.tools.encoders(requested)).then(e => {
+    if (e && store.settings.videoCodec === requested) encoders.value = e
+  })
+}, { immediate: true })
 const loginPassword = ref('')
 const videoPassword = ref(store.settings.videoPassword)
 async function savePassword(): Promise<void> {
@@ -506,7 +511,8 @@ function commitProxy(): void {
           >
             <span class="font-mono text-tx-text">{{ tool.name }}</span>
             <span v-if="tool.ok" class="truncate text-tx-muted" :title="tool.path">
-              {{ tool.version || t('settings.engine.ready') }}
+              <template v-if="tool.version">{{ tool.version }} · </template>
+              {{ t(tool.verification === 'verified' ? 'settings.engine.ready' : tool.verification === 'previous' ? 'settings.engine.previouslyVerified' : 'settings.engine.notVerified') }}
             </span>
             <span v-else class="flex items-center gap-1 truncate text-red-400" :title="tool.error">
               <Icon name="alert" :size="11" />
@@ -516,7 +522,10 @@ function commitProxy(): void {
           <li v-if="!store.tools.length" class="text-[11px] text-tx-muted">{{ t('settings.engine.checking') }}</li>
         </ul>
 
-        <div class="mt-3 flex items-center gap-2">
+        <div class="mt-3 flex items-center gap-2 flex-wrap">
+          <button type="button" class="tx-btn-ghost" :disabled="store.toolsVerifying" @click="store.refreshTools(true)">
+            {{ t(store.toolsVerifying ? 'settings.engine.checking' : 'settings.engine.verify') }}
+          </button>
           <button
             type="button"
             class="tx-btn-ghost flex items-center gap-1.5"

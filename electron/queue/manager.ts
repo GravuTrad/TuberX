@@ -14,6 +14,7 @@ import { tm } from '../i18n'
 import { engineLog } from '../engine/log'
 import { BOT_RETRY_DELAYS_MS, isBotCheckError } from '../engine/botcheck'
 import { isUnavailableError } from '../../shared/unavailable'
+import { startupTasks } from '../engine/startupTasks'
 
 export interface QueueEvents {
   changed: (rows: QueueRow[]) => void
@@ -42,7 +43,7 @@ export class QueueManager extends EventEmitter {
    * cannot fix (private, removed, geo-blocked, login) never trigger it.
    */
   private async selfHeal(message: string, rowId: string): Promise<boolean> {
-    if (!this.getSettings().autoUpdateEngine) return false
+    if (this.closing || !this.getSettings().autoUpdateEngine) return false
     if (/404|410|Not Found|Gone|private|removed|unavailable/i.test(message)) return false // nothing an update fixes
     if (!/Unable to extract|Unsupported URL|nsig|signature|failed to parse|Precondition check failed|Requested format is not available|JSON metadata|Unable to download (webpage|API page)|HTTP Error 4(00|10)|Incomplete data received/i.test(message)) return false
     if (Date.now() - this.lastHeal < 60 * 60 * 1000) return false
@@ -50,6 +51,7 @@ export class QueueManager extends EventEmitter {
     engineLog(rowId, 'self-heal: extractor error, checking for a newer yt-dlp before giving up')
     try {
       const r = await updateEngine((m) => engineLog(rowId, `self-heal: ${m}`))
+      if (this.closing) return false
       if (r.updated) {
         this.emit('engineUpdated', r.version)
         return true
@@ -65,6 +67,9 @@ export class QueueManager extends EventEmitter {
   private autoStart = new Set<string>()
   private active = 0
   private getSettings: () => Settings
+  private restoredPending = new Set<string>()
+  private closing = false
+  get hasActiveOperations(): boolean { return this.active > 0 || this.aborters.size > 0 }
 
   /** True while any download is running (an app update waits for it before restarting on its own). */
   get busy(): boolean {
@@ -75,8 +80,16 @@ export class QueueManager extends EventEmitter {
     super()
     this.getSettings = getSettings
     this.rows = db.loadQueue()
-    // Rows that never finished fetching get fetched again.
-    for (const r of this.rows) if (r.status === 'fetching' || (r.status === 'ready' && !r.media)) void this.fetch(r.id)
+    for (const r of this.rows) if (r.status === 'fetching' || (r.status === 'ready' && !r.media)) this.restoredPending.add(r.id)
+  }
+
+  /** Only schedule restored requests once the window and IPC handlers exist. Interactive requests bypass this queue. */
+  resumeUnfinishedMetadata(): void {
+    for (const id of this.restoredPending) startupTasks.schedule(async () => {
+      if (this.closing || !this.restoredPending.delete(id)) return
+      const row = this.rows.find(r => r.id === id)
+      if (row && !this.aborters.has(id) && (row.status === 'fetching' || (row.status === 'ready' && !row.media))) await this.fetch(id)
+    }, 1)
   }
 
   list(): QueueRow[] {
@@ -92,6 +105,7 @@ export class QueueManager extends EventEmitter {
   }
 
   private update(id: string, patch: Partial<QueueRow>): QueueRow | undefined {
+    if (this.closing) return
     const row = this.rows.find((r) => r.id === id)
     if (!row) return
     Object.assign(row, patch)
@@ -207,31 +221,37 @@ export class QueueManager extends EventEmitter {
 
   private async fetch(id: string) {
     const row = this.rows.find((r) => r.id === id)
-    if (!row) return
+    if (!row || this.closing || this.aborters.has(id)) return
+    this.restoredPending.delete(id)
     this.clearBotRetry(id)
     const ac = new AbortController()
     this.aborters.set(id, ac)
     this.update(id, { status: 'fetching', error: undefined, errorKind: undefined, retryAt: undefined, retryAttempt: undefined, retryTotal: undefined })
     let retry = false
+    let startAfterFetch = false
     try {
       const media: MediaItem = await fetchMetadata(row.url, this.getSettings(), { signal: ac.signal })
+      if (this.closing || ac.signal.aborted) return
       const formatId = pickFormat(media, row.formatId)
       // The preferred audio language applies once, when the row first learns what the video offers.
       // A refetch (retry, sign-in check) keeps whatever the row has, including a deliberate "original".
       const audioLanguage = row.media || row.audioLanguage ? row.audioLanguage : preferredDub(media.audioLanguages, this.getSettings().preferredAudioLanguage)
       this.botAttempts.delete(id)
       this.update(id, { media, formatId, audioLanguage, status: 'ready' })
-      if (this.autoStart.delete(id) && !media.isPlaylist) this.start([id])
+      startAfterFetch = this.autoStart.delete(id) && !media.isPlaylist
     } catch (e) {
-      if (ac.signal.aborted) return
+      if (this.closing || ac.signal.aborted) return
       const msg = (e as Error).message
       if (isBotCheckError(e)) this.scheduleBotRetry(id, msg, () => void this.fetch(id))
       else if (await this.selfHeal(msg, id)) retry = true
-      else this.update(id, { status: 'failed', error: msg, errorKind: isUnavailableError(msg) ? 'unavailable' : undefined })
+      else if (!ac.signal.aborted) this.update(id, { status: 'failed', error: msg, errorKind: isUnavailableError(msg) ? 'unavailable' : undefined })
     } finally {
-      this.aborters.delete(id)
+      // Do not remove a controller installed by a newer request.
+      if (this.aborters.get(id) === ac) this.aborters.delete(id)
     }
+    if (this.closing || ac.signal.aborted) return
     if (retry) await this.fetch(id)
+    else if (startAfterFetch) this.start([id])
   }
 
   /** A row keeps the destination it was added with; if that folder is gone, the current setting wins. */
@@ -241,6 +261,7 @@ export class QueueManager extends EventEmitter {
 
   remove(ids: string[]) {
     for (const id of ids) {
+      this.restoredPending.delete(id)
       this.clearBotRetry(id)
       this.botAttempts.delete(id)
     }
@@ -312,6 +333,15 @@ export class QueueManager extends EventEmitter {
   cancel(id: string) {
     const row = this.rows.find((r) => r.id === id)
     if (!row) return
+    if (this.restoredPending.delete(id) || row.status === 'fetching') {
+      // Metadata cancellation must not leave a phantom fetching row or cancel a later retry.
+      this.autoStart.delete(id)
+      this.clearBotRetry(id)
+      this.aborters.get(id)?.abort()
+      this.aborters.delete(id)
+      this.update(id, { status: 'cancelled', error: undefined })
+      return
+    }
     this.pausing.delete(id)
     const active = this.aborters.get(id)
     if (active) active.abort() // runDownload's catch finishes the reset
@@ -340,7 +370,17 @@ export class QueueManager extends EventEmitter {
     for (const r of this.rows) this.cancel(r.id)
   }
 
+  shutdown(): void {
+    this.closing = true
+    this.restoredPending.clear() // Keep persisted unfinished rows available for next launch.
+    for (const t of this.botTimers.values()) clearTimeout(t)
+    this.botTimers.clear()
+    // Preserve persisted unfinished rows and partial downloads; no more SQLite writes after shutdown.
+    for (const controller of this.aborters.values()) controller.abort()
+  }
+
   private pump() {
+    if (this.closing) return
     const limit = this.getSettings().concurrentDownloads
     while (this.active < limit) {
       const next = this.rows.find((r) => r.status === 'queued')
@@ -445,12 +485,14 @@ export class QueueManager extends EventEmitter {
         },
       })
       let result = await run(plan)
+      if (this.closing) return
       if (result.skipped && collides && !plan.overwrite && !plan.nameTag && settings.onConflict === 'keep-both') {
         // A same-named video file exists that nothing on record produced. It stays; this quality goes beside it.
         plan = { nameTag: qualityTag(format), overwrite: false }
         engineLog(row.id, `--- retry nameTag=${plan.nameTag}: kept existing ${result.outputPath || 'same-named file'}`)
         result = await run(plan)
       }
+      if (this.closing) return
       if (!result.skipped && !result.codecApplied && settings.videoCodec !== 'auto' && (format.kind === 'video' || format.kind === 'video-only')) {
         // Forced codec: sources that arrived in anything else are re-encoded in place, with progress.
         const used = await convertVideo(result.outputPath, settings.videoCodec, {
@@ -469,6 +511,7 @@ export class QueueManager extends EventEmitter {
         })
         engineLog(row.id, used ? `converted to ${settings.videoCodec} with ${used}` : `already ${settings.videoCodec}; no conversion needed`)
       }
+      if (this.closing) return
       if (result.skipped) {
         this.update(row.id, { status: 'skipped', outputPath: result.outputPath || undefined, progress: undefined })
       } else {
@@ -493,6 +536,7 @@ export class QueueManager extends EventEmitter {
         this.emit('completed', { ...row })
       }
     } catch (e) {
+      if (this.closing) return
       const msg = (e as Error).message
       if (ac.signal.aborted || msg === 'cancelled') {
         if (this.pausing.delete(row.id)) {
@@ -511,7 +555,7 @@ export class QueueManager extends EventEmitter {
       this.active--
       this.pump()
       // Nothing running and nothing waiting: the queue has drained. Carries the row that finished it.
-      if (this.active === 0 && !this.rows.some((r) => r.status === 'queued')) this.emit('idle', { ...row })
+      if (!this.closing && this.active === 0 && !this.rows.some((r) => r.status === 'queued')) this.emit('idle', { ...row })
     }
   }
 }
