@@ -222,8 +222,13 @@ onMounted(() => {
   void settings.load().then(() => {
     applyFormat.value = settings.settings.defaultFormatId
   })
-  void settings.refreshTools()
   void queue.refresh()
+  // Mount readiness delivers pending links even when animation frames are throttled.
+  void window.tuberx?.app.rendererReady(false).catch(() => {})
+  // Separate frame opportunity from mount; neither guarantees OS composition.
+  requestAnimationFrame(() => requestAnimationFrame(() => {
+    void window.tuberx?.app.rendererReady(true).catch(() => {})
+  }))
 })
 
 onBeforeUnmount(() => {

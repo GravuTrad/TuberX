@@ -8,7 +8,8 @@ import { app } from 'electron'
 import type { AppInfo, LaterEntry, MainEvents, Settings, Subscription } from '../../shared/types'
 import { urlKey } from '../../shared/urls'
 import type { TuberDb } from '../db/database'
-import { checkAllTools } from '../engine/tools'
+import { checkAllTools, inspectAllTools } from '../engine/tools'
+import { startupTasks } from '../engine/startupTasks'
 import { updateEngine } from '../engine/updater'
 import { hasSecret, setSecret } from '../secrets'
 import { canInstallInPlace, checkForUpdate, installUpdate, scheduleUpdateChecks, updateStatus } from '../appUpdate'
@@ -217,13 +218,14 @@ export function registerIpc(queue: QueueManager, db: TuberDb) {
   const subsChanged = () => send('subs:changed', db.listSubs())
   /** Fetch the playlist/channel flat and return its entries (url + title + thumbnail). */
   const fetchEntries = async (url: string) => {
-    const media = await fetchMetadata(url, getSettings(), { noPlaylist: false })
+    const media = await fetchMetadata(url, getSettings(), { noPlaylist: false, signal: startupTasks.signal })
     const entries = (media.entries ?? []).map((e) => e.url).filter(Boolean)
     return { media, entries }
   }
   ipcMain.handle('subs:list', () => db.listSubs())
   ipcMain.handle('subs:add', async (_e, url: string) => {
     const { media, entries } = await fetchEntries(url)
+    startupTasks.signal.throwIfAborted()
     if (!media.isPlaylist) throw new Error(tm('subs.notPlaylist'))
     const sub: Subscription = {
       id: randomUUID(), url, title: media.playlistTitle || media.title || url, thumbnail: media.thumbnail,
@@ -238,11 +240,14 @@ export function registerIpc(queue: QueueManager, db: TuberDb) {
     subsChanged()
   })
   const checkSubs = async (ids?: string[]): Promise<number> => {
+    if (startupTasks.isClosed) return 0
     const subs = db.listSubs().filter((s) => !ids || ids.includes(s.id))
     let found = 0
     for (const s of subs) {
+      if (startupTasks.isClosed) break
       try {
         const { media, entries } = await fetchEntries(s.url)
+        if (startupTasks.isClosed) break
         const known = new Set(db.subKnown(s.id))
         const fresh = [...new Set([...s.newUrls, ...entries.filter((u) => !known.has(u))])]
         found += fresh.length - s.newUrls.length
@@ -251,7 +256,7 @@ export function registerIpc(queue: QueueManager, db: TuberDb) {
         engineLog('subs', `${s.url}: ${(e as Error).message}`)
       }
     }
-    subsChanged()
+    if (!startupTasks.isClosed) subsChanged()
     return found
   }
   ipcMain.handle('subs:check', (_e, ids?: string[]) => checkSubs(ids))
@@ -275,8 +280,9 @@ export function registerIpc(queue: QueueManager, db: TuberDb) {
     const n = await checkSubs()
     if (n) send('toast', { kind: 'info', message: n === 1 ? tm('toast.subsNewOne') : tm('toast.subsNewMany', { n }) })
   }
-  setTimeout(() => void launchCheck(), 20_000)
-  setInterval(() => void launchCheck(), 6 * 60 * 60 * 1000)
+  startupTasks.schedule(launchCheck, 2, 20_000, 'subscriptions')
+  const subscriptionTimer = setInterval(() => startupTasks.schedule(launchCheck, 2, 0, 'subscriptions'), 6 * 60 * 60 * 1000)
+  app.once('before-quit', () => clearInterval(subscriptionTimer))
 
   // ---- later ----
   ipcMain.handle('later:list', () => db.listLater())
@@ -295,8 +301,10 @@ export function registerIpc(queue: QueueManager, db: TuberDb) {
     // Fill in titles in the background so the list is readable
     void (async () => {
       for (const e of fresh) {
+        if (startupTasks.isClosed) break
         try {
-          const m = await fetchMetadata(e.url, getSettings())
+          const m = await fetchMetadata(e.url, getSettings(), { signal: startupTasks.signal })
+          if (startupTasks.isClosed) break
           db.updateLater(e.id, { title: m.title, thumbnail: m.thumbnail, duration: m.duration })
           laterChanged()
         } catch {
@@ -388,8 +396,13 @@ export function registerIpc(queue: QueueManager, db: TuberDb) {
   })
 
   // ---- tools ----
-  ipcMain.handle('tools:status', () => checkAllTools())
-  ipcMain.handle('tools:encoders', async () => ({ h264: (await bestEncoder('h264'))?.label ?? null, h265: (await bestEncoder('h265'))?.label ?? null }))
+  ipcMain.handle('tools:status', () => inspectAllTools())
+  ipcMain.handle('tools:verify', () => checkAllTools(true))
+  ipcMain.handle('tools:encoders', async (_e, codec?: 'h264' | 'h265') => {
+    if (codec !== undefined && codec !== 'h264' && codec !== 'h265') throw new Error('invalid codec')
+    return { h264: codec === 'h265' ? null : (await bestEncoder('h264'))?.label ?? null,
+      h265: codec === 'h264' ? null : (await bestEncoder('h265'))?.label ?? null }
+  })
   ipcMain.handle('tools:updateEngine', async () => {
     const r = await updateEngine()
     if (r.updated) send('engine:updated', { to: r.version })

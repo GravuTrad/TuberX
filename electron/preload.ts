@@ -48,10 +48,12 @@ const api: TuberXApi = {
   },
   tools: {
     status: () => invoke('tools:status'),
+    verify: () => invoke('tools:verify'),
     updateEngine: () => invoke('tools:updateEngine'),
-    encoders: () => invoke('tools:encoders'),
+    encoders: (codec) => invoke('tools:encoders', codec),
   },
   app: {
+    rendererReady: (painted) => invoke('app:rendererReady', painted ?? false),
     info: () => invoke('app:info'),
   },
   update: {

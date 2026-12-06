@@ -1,0 +1,264 @@
+import { test } from 'bun:test'
+import assert from 'node:assert/strict'
+import { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { createHash } from 'node:crypto'
+import { ProbeQueue } from '../electron/engine/probeQueue'
+import { StartupTasks } from '../electron/engine/startupTasks'
+import { activateGeneration, generationCandidates } from '../electron/engine/engineGeneration'
+import { fingerprint } from '../electron/engine/toolIdentity'
+import { cachedVersion, sameFile } from '../electron/engine/toolCache'
+import { observeToolStart, observeToolSuccess, observedSuccess, forgetSuccess } from '../electron/engine/toolRuntime'
+
+const tick = () => new Promise<void>(resolve => setImmediate(resolve))
+const deferred = () => {
+  let release!: () => void
+  const promise = new Promise<void>(resolve => { release = resolve })
+  return { promise, release }
+}
+function sandbox(): { dir: string; cleanup: () => void } {
+  const dir = mkdtempSync(join(tmpdir(), 'tuberx-startup-test-'))
+  return { dir, cleanup: () => rmSync(dir, { recursive: true, force: true }) }
+}
+
+test('same generation shares one version probe; different generations are independent', async () => {
+  const queue = new ProbeQueue<string, string>()
+  const gate = deferred()
+  let calls = 0
+  const a = queue.run('yt-dlp:old', async () => { calls++; await gate.promise; return 'old' })
+  const duplicate = queue.run('yt-dlp:old', async () => { throw new Error('duplicate') })
+  const b = queue.run('yt-dlp:new', async () => { calls++; return 'new' })
+  assert.equal(a, duplicate)
+  await tick()
+  assert.equal(calls, 1)
+  gate.release()
+  assert.deepEqual(await Promise.all([a, duplicate, b]), ['old', 'old', 'new'])
+  assert.equal(calls, 2)
+})
+
+test('a rejected probe does not poison the queue; an explicit new request can retry', async () => {
+  const q = new ProbeQueue<string, number>()
+  const fail = q.run('yt-dlp', async () => { throw new Error('probe failed') })
+  const next = q.run('ffmpeg', async () => 1)
+  await assert.rejects(fail, /probe failed/)
+  assert.equal(await next, 1)
+  assert.equal(await q.run('yt-dlp', async () => 2), 2)
+})
+
+test('automatic tasks wait for readiness; priority controls only queued background work', async () => {
+  const tasks = new StartupTasks()
+  const events: string[] = []
+  tasks.schedule(() => events.push('restore'), 1)
+  tasks.schedule(() => events.push('update'), 0)
+  tasks.schedule(() => events.push('subscriptions'), 2)
+  await tick()
+  assert.deepEqual(events, [])
+  tasks.open()
+  await tick()
+  assert.deepEqual(events, ['update', 'restore', 'subscriptions'])
+  tasks.close()
+})
+
+test('pending automatic work yields while an interactive queue operation is active', async () => {
+  const tasks = new StartupTasks()
+  let busy = true
+  let launched = false
+  tasks.setCanStart(() => !busy)
+  tasks.schedule(() => { launched = true })
+  tasks.open()
+  await tick()
+  assert.equal(launched, false)
+  busy = false
+  tasks.setCanStart(() => !busy)
+  await tick()
+  assert.equal(launched, true)
+  tasks.close()
+})
+
+test('closing before readiness cancels pending automatic tasks and timers', async () => {
+  const tasks = new StartupTasks()
+  let launched = 0
+  tasks.schedule(() => { launched++ })
+  tasks.schedule(() => { launched++ }, 1, 5)
+  tasks.close()
+  tasks.open()
+  await new Promise(resolve => setTimeout(resolve, 15))
+  assert.equal(launched, 0)
+})
+
+test('failed background task is reported and does not prevent subsequent tasks', async () => {
+  const errors: unknown[] = []
+  const tasks = new StartupTasks(error => errors.push(error))
+  let later = false
+  tasks.schedule(() => { throw new Error('background') })
+  tasks.schedule(() => { later = true })
+  tasks.open()
+  await tick()
+  assert.equal(errors.length, 1)
+  assert.equal(later, true)
+  tasks.close()
+})
+
+test('an engine replacement preserves paths used by in-flight operations', async () => {
+  const { dir, cleanup } = sandbox()
+  try {
+    const stage = join(dir, 'yt-dlp.new')
+    mkdirSync(stage); writeFileSync(join(stage, 'yt-dlp'), 'old')
+    const { path: old } = await activateGeneration(dir, stage, 'yt-dlp', async path => readFileSync(path, 'utf8'))
+    mkdirSync(stage); writeFileSync(join(stage, 'yt-dlp'), 'new')
+    const { path: next, result } = await activateGeneration(dir, stage, 'yt-dlp', async path => {
+      assert.deepEqual(generationCandidates(dir, 'yt-dlp'), [old])
+      return readFileSync(path, 'utf8')
+    })
+    assert.equal(result, 'new')
+    assert.notEqual(old, next)
+    assert.equal(readFileSync(old, 'utf8'), 'old')
+    assert.equal(readFileSync(next, 'utf8'), 'new')
+    assert.deepEqual(generationCandidates(dir, 'yt-dlp'), [next, old])
+  } finally { cleanup() }
+})
+
+test('failure at the pointer replacement step leaves the old generation active', async () => {
+  const { dir, cleanup } = sandbox()
+  try {
+    const stage = join(dir, 'yt-dlp.new')
+    mkdirSync(stage); writeFileSync(join(stage, 'yt-dlp'), 'old')
+    const { path: old } = await activateGeneration(dir, stage, 'yt-dlp', async path => readFileSync(path, 'utf8'))
+    const pointer = join(dir, 'yt-dlp.active.json')
+    const before = readFileSync(pointer, 'utf8')
+    mkdirSync(stage); writeFileSync(join(stage, 'yt-dlp'), 'new')
+    await assert.rejects(activateGeneration(dir, stage, 'yt-dlp', async () => 'new', () => { throw new Error('locked pointer') }), /locked pointer/)
+    assert.equal(readFileSync(pointer, 'utf8'), before)
+    assert.deepEqual(generationCandidates(dir, 'yt-dlp'), [old])
+    assert.equal(readFileSync(old, 'utf8'), 'old')
+    assert.equal(readdirSync(join(dir, 'yt-dlp-versions')).length, 1)
+  } finally { cleanup() }
+})
+
+test('a failed validation at the final path preserves the active generation', async () => {
+  const { dir, cleanup } = sandbox()
+  try {
+    const stage = join(dir, 'yt-dlp.new')
+    mkdirSync(stage); writeFileSync(join(stage, 'yt-dlp'), 'old')
+    const { path: old } = await activateGeneration(dir, stage, 'yt-dlp', async () => 'old')
+    mkdirSync(stage); writeFileSync(join(stage, 'yt-dlp'), 'broken')
+    await assert.rejects(activateGeneration(dir, stage, 'yt-dlp', async path => {
+      assert.notEqual(path, old)
+      assert.equal(readFileSync(path, 'utf8'), 'broken')
+      throw new Error('cannot run at final path')
+    }), /cannot run at final path/)
+    assert.deepEqual(generationCandidates(dir, 'yt-dlp'), [old])
+    assert.equal(readdirSync(join(dir, 'yt-dlp-versions')).length, 1)
+  } finally { cleanup() }
+})
+
+test('an invalid pointer cannot select a path outside the generations directory', () => {
+  const { dir, cleanup } = sandbox()
+  try {
+    writeFileSync(join(dir, 'yt-dlp.active.json'), JSON.stringify({ schema: 1, active: '../../arbitrary' }))
+    assert.deepEqual(generationCandidates(dir, 'yt-dlp'), [])
+  } finally { cleanup() }
+})
+
+test('cache distinguishes metadata from runtime evidence and detects dependency directory changes', () => {
+  const { dir, cleanup } = sandbox()
+  try {
+    const exe = join(dir, 'yt-dlp')
+    writeFileSync(exe, 'tool')
+    const before = fingerprint(exe)!
+    assert.equal(cachedVersion({ ...before, version: 'v', source: 'manifest' }, before), 'v')
+    assert.equal(cachedVersion({ ...before, version: 123 as unknown as string }, before), null)
+    assert.equal(observedSuccess(before), false)
+    observeToolSuccess(observeToolStart(exe))
+    assert.equal(observedSuccess(before), true)
+    mkdirSync(join(dir, '_internal'))
+    const after = fingerprint(exe)!
+    assert.equal(sameFile(before, after), false)
+    assert.equal(observedSuccess(after), false)
+    assert.equal(cachedVersion({ ...before, version: 'v' }, after), null)
+    forgetSuccess(exe)
+  } finally { cleanup() }
+})
+
+test('real successful execution cannot verify a replaced executable', () => {
+  const { dir, cleanup } = sandbox()
+  try {
+    const exe = join(dir, 'ffmpeg')
+    writeFileSync(exe, 'old')
+    const before = observeToolStart(exe)
+    writeFileSync(exe, 'new version')
+    observeToolSuccess(before)
+    assert.equal(observedSuccess(fingerprint(exe)!), false)
+  } finally { cleanup() }
+})
+
+// Native sidecars are reused for cross-builds only when the exact copied executable matches.
+// This case never attempts to launch a Windows or macOS binary on the wrong host.
+test('cross-build manifest preserves a matching native observation and rejects changed bytes', async () => {
+  const { dir, cleanup } = sandbox()
+  try {
+    const platform = process.platform === 'win32' ? 'darwin' : 'win32'
+    const arch = platform === 'win32' ? 'x64' : 'arm64'
+    const exe = platform === 'win32' ? 'ffmpeg.exe' : 'ffmpeg'
+    const path = join(dir, exe)
+    const bytes = 'test binary'
+    writeFileSync(path, bytes)
+    const digest = createHash('sha256').update(bytes).digest('hex')
+    writeFileSync(join(dir, 'tool-manifest.json'), JSON.stringify({ schema: 1, platform, arch, tools: { ffmpeg: { file: exe, version: '7.1', size: bytes.length, sha256: digest } } }))
+    // The test runner executes this from the repository root.
+    const { generate } = require('../scripts/tool-manifest.cjs') as { generate(root: string, platform: string): Promise<Record<string, { version: string }>> }
+    assert.equal((await generate(dir, platform)).ffmpeg.version, '7.1')
+    writeFileSync(path, 'best binary') // same size, different bytes
+    assert.equal((await generate(dir, platform)).ffmpeg, undefined)
+  } finally { cleanup() }
+})
+
+
+test('busy state can change before a scheduled task actually starts', async () => {
+  const tasks = new StartupTasks()
+  let busy = false
+  let launched = 0
+  tasks.setCanStart(() => !busy)
+  tasks.open()
+  tasks.schedule(() => { launched++ })
+  busy = true
+  await tick()
+  assert.equal(launched, 0)
+  busy = false
+  tasks.setCanStart(() => !busy)
+  await tick()
+  assert.equal(launched, 1)
+  tasks.close()
+})
+
+test('periodic background requests coalesce while pending and running', async () => {
+  const tasks = new StartupTasks()
+  const gate = deferred()
+  let launched = 0
+  const action = async () => { launched++; await gate.promise }
+  tasks.schedule(action, 2, 0, 'subscriptions')
+  tasks.schedule(action, 2, 0, 'subscriptions')
+  tasks.open()
+  await tick()
+  tasks.schedule(action, 2, 0, 'subscriptions')
+  assert.equal(launched, 1)
+  gate.release()
+  await tick()
+  assert.equal(launched, 1)
+  tasks.schedule(action, 2, 0, 'subscriptions')
+  await tick()
+  assert.equal(launched, 2)
+  tasks.close()
+})
+
+
+test('closing the scheduler aborts its shared cancellation signal exactly once', () => {
+  const tasks = new StartupTasks()
+  let aborted = 0
+  tasks.signal.addEventListener('abort', () => aborted++)
+  tasks.close()
+  tasks.close()
+  assert.equal(tasks.signal.aborted, true)
+  assert.equal(aborted, 1)
+})

@@ -177,7 +177,9 @@ export interface ToolStatus {
   name: 'yt-dlp' | 'ffmpeg' | 'aria2c' | 'deno' | 'pot-helper'
   path: string
   version?: string
+  /** ok means present or last check succeeded; verification distinguishes actual evidence. */
   ok: boolean
+  verification?: 'unverified' | 'previous' | 'verified'
   error?: string
 }
 
@@ -401,11 +403,13 @@ export interface TuberXApi {
   }
   tools: {
     status(): Promise<ToolStatus[]>
+    verify(): Promise<ToolStatus[]>
     updateEngine(): Promise<{ updated: boolean; version: string }>
     /** Which encoder a conversion would use on this machine, per codec (null: none available). Probed once. */
-    encoders(): Promise<{ h264: string | null; h265: string | null }>
+    encoders(codec?: 'h264' | 'h265'): Promise<{ h264: string | null; h265: string | null }>
   }
   app: {
+    rendererReady(painted?: boolean): Promise<void>
     info(): Promise<AppInfo>
   }
   update: {

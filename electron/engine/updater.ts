@@ -1,12 +1,18 @@
 import { chmodSync, existsSync, mkdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { spawn } from 'node:child_process'
 import { join } from 'node:path'
-import { resolveTool, userBinDir } from './paths'
+import { userBinDir } from './paths'
 import { run } from './run'
-import { checkTool } from './tools'
+import { checkTool, knownToolVersion, rememberInstalledVersion } from './tools'
 import { sysTool } from './systools'
 import { ENGINE_RELEASE_PREFIX, verifyEngineDownload } from './checksum'
 import { engineLog } from './log'
+import { activateGeneration } from './engineGeneration'
+import { fingerprint } from './toolIdentity'
+import { sameFile } from './toolCache'
+import { startupTasks } from './startupTasks'
+
+const bounded = (ms: number) => AbortSignal.any([startupTasks.signal, AbortSignal.timeout(ms)])
 
 /**
  * Engine self-update: fetch the latest yt-dlp release from GitHub into userData/bin,
@@ -24,16 +30,18 @@ function assetName(): string {
 function unzip(zip: string, dest: string): Promise<void> {
   // bsdtar ships with Windows 10+ and macOS and reads zip files.
   return new Promise((resolve, reject) => {
-    const p = spawn(sysTool('tar'), ['-xf', zip, '-C', dest], { windowsHide: true, stdio: 'ignore' })
+    const p = spawn(sysTool('tar'), ['-xf', zip, '-C', dest], { windowsHide: true, stdio: 'ignore', signal: bounded(180_000) })
     p.on('error', reject)
     p.on('close', (code) => (code === 0 ? resolve() : reject(new Error(`tar exited ${code}`))))
   })
 }
 
-/** The installed yt-dlp's version: remembered while the file is unchanged, so the startup check starts nothing. */
+/** Version information is not a runtime-health assertion. Probe only if no confirmed version is available. */
 export async function currentEngineVersion(): Promise<string | null> {
-  const s = await checkTool('yt-dlp')
-  return s.ok ? (s.version ?? null) : null
+  const known = await knownToolVersion('yt-dlp')
+  if (known) return known
+  const s = await checkTool('yt-dlp', true)
+  return s.ok && s.verification === 'verified' ? (s.version ?? null) : null
 }
 
 export interface EngineRelease {
@@ -46,7 +54,7 @@ export interface EngineRelease {
 }
 
 export async function latestEngineVersion(): Promise<EngineRelease> {
-  const res = await fetch(RELEASE_API, { headers: { 'User-Agent': 'TuberX', Accept: 'application/vnd.github+json' } })
+  const res = await fetch(RELEASE_API, { headers: { 'User-Agent': 'TuberX', Accept: 'application/vnd.github+json' }, signal: bounded(30_000) })
   if (!res.ok) throw new Error(`GitHub API ${res.status}`)
   const json = (await res.json()) as { tag_name: string; assets: { name: string; browser_download_url: string; digest?: string | null }[] }
   const asset = json.assets.find((a) => a.name === assetName())
@@ -78,12 +86,11 @@ async function runEngineUpdate(log: (m: string) => void): Promise<{ updated: boo
   const dir = userBinDir()
   mkdirSync(dir, { recursive: true })
   const exe = process.platform === 'win32' ? '.exe' : ''
-  const target = join(dir, 'yt-dlp')
   const staging = join(dir, 'yt-dlp.new')
   const zip = join(dir, 'yt-dlp.download.zip')
   const [res, sumsRes] = await Promise.all([
-    fetch(latest.url, { headers: { 'User-Agent': 'TuberX' } }),
-    fetch(latest.sumsUrl, { headers: { 'User-Agent': 'TuberX' } }),
+    fetch(latest.url, { headers: { 'User-Agent': 'TuberX' }, signal: bounded(600_000) }),
+    fetch(latest.sumsUrl, { headers: { 'User-Agent': 'TuberX' }, signal: bounded(30_000) }),
   ])
   if (!res.ok) throw new Error(`download ${res.status}`)
   if (!sumsRes.ok) throw new Error(`SHA2-256SUMS download ${sumsRes.status}; update not installed`)
@@ -106,16 +113,18 @@ async function runEngineUpdate(log: (m: string) => void): Promise<{ updated: boo
   const newExe = join(staging, `yt-dlp${exe}`)
   if (process.platform !== 'win32') chmodSync(newExe, 0o755)
 
-  // Verify the new build actually runs before swapping it in.
-  const probe = await run(newExe, ['--version'], { timeoutMs: 90000 }).done
-  if (probe.code !== 0 || !probe.stdout.trim()) {
-    rmSync(staging, { recursive: true, force: true })
-    throw new Error('downloaded yt-dlp failed to run')
-  }
-  rmSync(target, { recursive: true, force: true })
-  rmSync(join(dir, `yt-dlp${exe}`), { force: true }) // pre-0.2.7 single-file copy
-  renameSync(staging, target)
-  return { updated: true, version: probe.stdout.trim() }
+  // Validate once at the final path while the previous engine remains active.
+  const { result } = await activateGeneration(dir, staging, `yt-dlp${exe}`, async (candidate) => {
+    const before = fingerprint(candidate)
+    const probe = await run(candidate, ['--version'], { timeoutMs: 90000, signal: startupTasks.signal }).done
+    startupTasks.signal.throwIfAborted()
+    const version = probe.stdout.split(/\r?\n/)[0].trim()
+    const after = fingerprint(candidate)
+    if (probe.code !== 0 || version !== latest.version || !before || !after || !sameFile(before, after)) throw new Error('downloaded yt-dlp failed validation')
+    return { version, identity: after }
+  })
+  rememberInstalledVersion('yt-dlp', result.identity, result.version)
+  return { updated: true, version: result.version }
 }
 
 /**

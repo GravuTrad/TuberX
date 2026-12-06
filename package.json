@@ -52,6 +52,7 @@
       "dist-electron/**/*",
       "package.json"
     ],
+    "afterPack": "scripts/tool-manifest.cjs",
     "afterAllArtifactBuild": "scripts/after-all-artifacts.cjs",
     "extraResources": [
       {
