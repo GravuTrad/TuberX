@@ -15,7 +15,8 @@ describe('process launching', () => {
   })
 
   test('system utilities resolve to an absolute path on this machine', () => {
-    for (const t of ['tar', 'pgrep'] as const) expect(isAbsolute(sysTool(t))).toBe(true)
+    const tools = process.platform === 'win32' ? (['tar', 'taskkill'] as const) : (['tar', 'pgrep'] as const)
+    for (const t of tools) expect(isAbsolute(sysTool(t))).toBe(true)
   })
 
   test('Windows utilities resolve under System32, never by bare name when the file exists', () => {
