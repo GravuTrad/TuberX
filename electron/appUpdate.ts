@@ -10,7 +10,7 @@ import { engineLog } from './queue/manager'
 import { tm } from './i18n'
 import { run } from './engine/run'
 import { sysTool } from './engine/systools'
-import { installMode, isDeveloperIdSigned, parkedExePath, portableAssets, verifyReleaseFile, type InstallMode, type ReleaseAsset } from './updatePlan'
+import { installMode, readZipDistribution, isDeveloperIdSigned, parkedExePath, portableAssets, verifyReleaseFile, type InstallMode, type ReleaseAsset } from './updatePlan'
 
 /**
  * App updates. The source of truth is GitHub Releases (DRAZY/TuberX): a check 15 s after every launch, then
@@ -86,7 +86,7 @@ export function updateInstallMode(): Promise<InstallMode> {
       platform: process.platform,
       packaged: app.isPackaged,
       portableExe,
-      zipDistribution: process.platform === 'win32' && app.isPackaged && JSON.parse(readFileSync(join(app.getAppPath(), 'package.json'), 'utf8')).tuberxDistribution === 'zip',
+      zipDistribution: process.platform === 'win32' && app.isPackaged && readZipDistribution(() => readFileSync(join(app.getAppPath(), 'package.json'), 'utf8')),
       developerIdSigned: process.platform === 'darwin' && app.isPackaged ? await macDeveloperIdSigned() : undefined,
       portableDirWritable: portableExe ? dirWritable(dirname(portableExe)) : undefined,
     })

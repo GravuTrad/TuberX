@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 import { createHash } from 'node:crypto'
 import { join } from 'node:path'
-import { installMode, isDeveloperIdSigned, parkedExePath, portableAssets, verifyReleaseFile, RELEASE_DOWNLOAD_PREFIX } from '../electron/updatePlan'
+import { installMode, readZipDistribution, isDeveloperIdSigned, parkedExePath, portableAssets, verifyReleaseFile, RELEASE_DOWNLOAD_PREFIX } from '../electron/updatePlan'
 // eslint-disable-next-line @typescript-eslint/no-require-imports
 const { toolEntitlements } = require('../scripts/mac-sign.cjs') as { toolEntitlements: (app: string, file: string) => string | null }
 
@@ -109,4 +109,13 @@ describe('mac-sign hook: per-tool entitlements', () => {
     expect(toolEntitlements(appPath, join(appPath, 'Contents', 'Frameworks', 'TuberX Helper (Renderer).app'))).toBeNull()
     expect(toolEntitlements(appPath, res('app.asar'))).toBeNull()
   })
+})
+
+test('invalid distribution metadata fails safely to manual updates', () => {
+  for (const raw of ['{', 'null', '[]', '{"tuberxDistribution":"future"}']) {
+    expect(installMode({ platform: 'win32', packaged: true, zipDistribution: readZipDistribution(() => raw) })).toEqual({kind:'manual',reason:'unsupported'})
+  }
+  expect(readZipDistribution(() => { throw Error('unreadable') })).toBe('unknown')
+  expect(readZipDistribution(() => '{"name":"tuberx"}')).toBe(false)
+  expect(readZipDistribution(() => '{"tuberxDistribution":"zip"}')).toBe(true)
 })
