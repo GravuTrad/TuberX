@@ -14,11 +14,11 @@ jobs:
       matrix:
         include:
           - variant: queue
-            ref: e8fa9bc87ee31d5c5505ec2f507e6a422a146102
+            ref: 282648478fd8cb70ca2b3d7b39b525a1391be4c5
           - variant: cache
-            ref: d6fe7be335a8f136b605d379887b7ac0d837e8bd
+            ref: 933aede2f01f47497086231d10e30942a229e49a
           - variant: zip
-            ref: a3afc541b6c3c9037c9e02f63dab1e0ea5065b9e
+            ref: 6302de725c53e6fca8c13b521f5ac7f93de239b7
     env:
       CSC_IDENTITY_AUTO_DISCOVERY: 'false'
       VARIANT: ${{ matrix.variant }}
