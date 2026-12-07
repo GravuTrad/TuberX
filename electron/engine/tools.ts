@@ -6,7 +6,7 @@ import Store from 'electron-store'
 import { run } from './run'
 import { tm } from '../i18n'
 import { engineLog } from './log'
-import { cachedVersion, sameFile, type CachedTool, type ToolFingerprint } from './toolCache'
+import { cachedVersion, confirmedCachedVersion, sameFile, type CachedTool, type ToolFingerprint } from './toolCache'
 import { fingerprint, runtimeDependencyStamp } from './toolIdentity'
 import { observedSuccess, forgetSuccess, observeToolSuccess, notifyToolChange } from './toolRuntime'
 import { bundledVersion, confirmedBundledVersion } from './bundledManifest'
@@ -87,8 +87,9 @@ export function inspectTool(name: CheckedTool): ToolStatus {
 export async function knownToolVersion(name: CheckedTool): Promise<string | null> {
   const now = current(name)
   if (!now) return null
-  const remembered = readVersion(name, now)
-  if (remembered) return remembered
+  const versionFromCache = readVersion(name, now)
+  // Metadata is advisory: a dependency audit invalidated the previous runtime evidence.
+  if (versionFromCache) return confirmedCachedVersion(remembered.get(name) ?? undefined, now)
   const failed = failures.get(name)
   if (failed && sameFile(failed.identity, now)) return null
   const version = await confirmedBundledVersion(name, now)
@@ -97,7 +98,7 @@ export async function knownToolVersion(name: CheckedTool): Promise<string | null
     const latestFailure = failures.get(name)
     if (latestFailure && sameFile(latestFailure.identity, now)) return null
     const latestVersion = readVersion(name, now)
-    if (latestVersion) return latestVersion
+    if (latestVersion) return confirmedCachedVersion(remembered.get(name) ?? undefined, now)
     remember(name, { ...now, version, source: 'manifest' })
     return version
   }
@@ -149,15 +150,19 @@ export async function checkTool(name: CheckedTool, fresh = false): Promise<ToolS
           try {
             const recovered = await recoverPreviousGeneration(userBinDir(), process.platform === 'win32' ? 'yt-dlp.exe' : 'yt-dlp', now.path, async path => {
               const before = fingerprint(path)
+              const beforeRuntime = await runtimeDependencyStamp(path, startupTasks.signal)
               const probe = await run(path, VERSION_ARGS[name], { timeoutMs: 90000, signal: startupTasks.signal }).done
               startupTasks.signal.throwIfAborted()
               const version = parseVersion(name, probe.stdout || probe.stderr)
               const after = fingerprint(path)
+              const runtimeStamp = await runtimeDependencyStamp(path, startupTasks.signal)
+              if (beforeRuntime !== runtimeStamp) throw Error('previous engine dependencies changed during validation')
+              startupTasks.signal.throwIfAborted()
               if (probe.code !== 0 || probe.timedOut || probe.orphaned || probe.stalled || !version || !before || !after || !sameFile(before, after)) throw Error('previous engine failed validation')
-              return { version, identity: after }
+              return { version, identity: after, runtimeStamp }
             })
             if (recovered) {
-              rememberInstalledVersion(name, recovered.result.identity, recovered.result.version)
+              rememberInstalledVersion(name, recovered.result.identity, recovered.result.version, recovered.result.runtimeStamp)
               engineLog('engine', 'recovered previous yt-dlp ' + recovered.result.version + ' after failed version probe')
               return null
             }
