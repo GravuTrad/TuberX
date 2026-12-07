@@ -6,7 +6,7 @@ import Store from 'electron-store'
 import { run } from './run'
 import { tm } from '../i18n'
 import { engineLog } from './log'
-import { cachedVersion, sameFile, type CachedTool, type ToolFingerprint } from './toolCache'
+import { cachedVersion, confirmedCachedVersion, sameFile, type CachedTool, type ToolFingerprint } from './toolCache'
 import { fingerprint, runtimeDependencyStamp } from './toolIdentity'
 import { observedSuccess, forgetSuccess, observeToolSuccess, notifyToolChange } from './toolRuntime'
 import { bundledVersion, confirmedBundledVersion } from './bundledManifest'
@@ -89,8 +89,7 @@ export async function knownToolVersion(name: CheckedTool): Promise<string | null
   if (!now) return null
   const versionFromCache = readVersion(name, now)
   // Metadata is advisory: a dependency audit invalidated the previous runtime evidence.
-  if (versionFromCache && remembered.get(name)?.source === 'metadata') return null
-  if (versionFromCache) return versionFromCache
+  if (versionFromCache) return confirmedCachedVersion(remembered.get(name) ?? undefined, now)
   const failed = failures.get(name)
   if (failed && sameFile(failed.identity, now)) return null
   const version = await confirmedBundledVersion(name, now)
@@ -99,8 +98,7 @@ export async function knownToolVersion(name: CheckedTool): Promise<string | null
     const latestFailure = failures.get(name)
     if (latestFailure && sameFile(latestFailure.identity, now)) return null
     const latestVersion = readVersion(name, now)
-    if (latestVersion && remembered.get(name)?.source === 'metadata') return null
-    if (latestVersion) return latestVersion
+    if (latestVersion) return confirmedCachedVersion(remembered.get(name) ?? undefined, now)
     remember(name, { ...now, version, source: 'manifest' })
     return version
   }

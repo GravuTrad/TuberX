@@ -33,3 +33,8 @@ export function cachedVersion(entry: CachedTool | undefined, now: ToolFingerprin
   if (!entry || !now || typeof entry.version !== 'string' || !entry.version.trim() || (entry.source !== undefined && entry.source !== 'manifest' && entry.source !== 'probe' && entry.source !== 'metadata')) return null
   return sameFile(entry, now) ? entry.version : null
 }
+
+/** Advisory-only entries must never suppress a verification or repair. */
+export function confirmedCachedVersion(entry: CachedTool | undefined, now: ToolFingerprint | null): string | null {
+  return entry?.source === 'metadata' ? null : cachedVersion(entry, now)
+}
