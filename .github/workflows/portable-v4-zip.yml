@@ -1,0 +1,137 @@
+name: V4 isolated Windows ZIP for HDD tests
+on:
+  push:
+    branches: [portable-v4-zip-test]
+permissions:
+  contents: read
+jobs:
+  windows:
+    if: github.repository == 'GravuTrad/TuberX'
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+      - name: Native tests
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          bun install --frozen-lockfile
+          bun run typecheck
+          bun test
+          bun scripts/i18n-check.ts
+      - name: Build with real Windows engines
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          New-Item -ItemType Directory -Force validation | Out-Null
+          $env:Path = "$env:SystemRoot\System32;$env:Path;C:\Program Files\Git\usr\bin"
+          bun scripts/fetch-tools.ts win32
+          bun scripts/fetch-pot.ts
+          bun x vite build
+          bun x electron-builder --win --x64 --dir --publish never
+      - name: Validate manifest and fresh / warm launches
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $root = (Resolve-Path release/win-unpacked/resources/bin).Path
+          $m = Get-Content "$root/tool-manifest.json" -Raw | ConvertFrom-Json
+          if ($m.platform -ne 'win32' -or $m.arch -ne 'x64' -or @($m.tools.PSObject.Properties).Count -ne 4) { throw 'Manifest incomplete' }
+          foreach ($entry in $m.tools.PSObject.Properties) {
+            $p = Join-Path $root $entry.Value.file
+            if ((Get-FileHash $p -Algorithm SHA256).Hash -ne $entry.Value.sha256) { throw "Wrong digest $p" }
+          }
+          Copy-Item "$root/tool-manifest.json" validation/
+          $env:TUBERX_USER_DATA = Join-Path $env:RUNNER_TEMP 'tuberx-v4'
+          New-Item -ItemType Directory -Force $env:TUBERX_USER_DATA | Out-Null
+          @{settings=@{settingsVersion=14;autoUpdateEngine=$false;updateCheckEvery='never';potHelper='off';destination=(Join-Path $env:TUBERX_USER_DATA 'downloads')}} |
+            ConvertTo-Json -Depth 4 | Set-Content (Join-Path $env:TUBERX_USER_DATA 'settings.json')
+          $exe = (Resolve-Path release/win-unpacked/TuberX.exe).Path
+          $log = Join-Path $env:TUBERX_USER_DATA 'logs/engine.log'
+          foreach ($i in 1,2) {
+            if (Test-Path $log) { Remove-Item $log }
+            $sw = [Diagnostics.Stopwatch]::StartNew()
+            $p = Start-Process $exe -PassThru
+            try {
+              $ready = $false
+              while ($sw.Elapsed.TotalSeconds -lt 90) {
+                if ((Test-Path $log) -and (@(Get-Content $log) -match 'renderer frame opportunity')) { $ready=$true; break }
+                Start-Sleep -Milliseconds 100
+              }
+              if (!$ready) { throw 'No renderer readiness signal' }
+              Write-Host "V4 trial $i frame observed in $($sw.ElapsedMilliseconds) ms"
+              Start-Sleep -Seconds 15
+              $lines = @(Get-Content $log)
+              if ($lines -match 'uncaught:|renderer gone:|GPU process gone:|page failed to load:|\[tools\].* (in|checked in) \d+ ms') { throw 'Fatal event or unexpected version probe' }
+            } finally {
+              Get-Process -Name TuberX -ErrorAction SilentlyContinue | ForEach-Object { if ($_.MainWindowHandle -ne 0) { [void]$_.CloseMainWindow() } }
+              Start-Sleep -Seconds 2
+              Get-Process -Name TuberX -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+              if (Test-Path $log) { Copy-Item $log "validation/trial-$i.log" }
+            }
+          }
+          Write-Host 'PASS: four manifest digests, two actual launches, no unexpected version probes'
+      - name: Prepare isolated ZIP payload
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force zip-package | Out-Null
+          $source = (Resolve-Path release/win-unpacked).Path
+          $dest = (Resolve-Path zip-package).Path
+          robocopy $source $dest /E /COPY:DAT /DCOPY:DAT /R:2 /W:1 /NFL /NDL /NJH /NJS /NP
+          if ($LASTEXITCODE -ge 8) { throw "Payload copy failed: $LASTEXITCODE" }
+          $global:LASTEXITCODE = 0
+          $files = @(Get-ChildItem $source -File -Recurse -Force)
+          if ($files.Count -ne @(Get-ChildItem $dest -File -Recurse -Force).Count) { throw 'Payload file count mismatch' }
+          $report = foreach ($file in $files) {
+            $rel = [IO.Path]::GetRelativePath($source,$file.FullName)
+            $hash = (Get-FileHash $file.FullName -Algorithm SHA256).Hash
+            if ($hash -ne (Get-FileHash (Join-Path $dest $rel) -Algorithm SHA256).Hash) { throw "Payload differs: $rel" }
+            [pscustomobject]@{file=$rel;sha256=$hash;bytes=$file.Length}
+          }
+          $report | ConvertTo-Json -Depth 3 | Set-Content validation/payload-sha256.json
+          Write-Host "PASS: $($files.Count) copied payload files verified"
+          @'
+          @echo off
+          setlocal
+          set "TUBERX_USER_DATA=%APPDATA%\TuberX-V4-test"
+          if not exist "%TUBERX_USER_DATA%" mkdir "%TUBERX_USER_DATA%"
+          >>"%TUBERX_USER_DATA%\launch-times-zip.txt" echo %date% %time% - ZIP launch requested
+          start "" "%~dp0TuberX.exe"
+          '@ | Set-Content zip-package/Lancer-V4-ZIP.cmd -Encoding ascii
+          @'
+          TuberX 0.3.15 V4 - isolated extract-once Windows x64 test
+          Extract the complete archive to a NEW directory on D: (do not overwrite V3).
+          Close all TuberX instances, then use Lancer-V4-ZIP.cmd.
+          Isolated profile: %APPDATA%\TuberX-V4-test
+          Engine log: %APPDATA%\TuberX-V4-test\logs\engine.log
+          Launch log: %APPDATA%\TuberX-V4-test\launch-times-zip.txt
+          App self-update and protocol registration disabled in this test build.
+          Engine self-update remains available. Disable automatic engine updates when comparing startup timings.
+          Keep Windows Defender enabled. Unsigned experimental software.
+          '@ | Set-Content zip-package/README-ZIP.txt -Encoding ascii
+          Copy-Item validation/payload-sha256.json zip-package/payload-sha256.json
+      - name: Upload validated V4 ZIP
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: TuberX-V4-Portable-ZIP-Windows-x64
+          path: zip-package/
+          include-hidden-files: true
+          if-no-files-found: error
+          compression-level: 6
+          retention-days: 7
+      - uses: actions/upload-artifact@v7.0.2
+        if: always()
+        with:
+          name: TuberX-V4-ZIP-verification
+          path: validation/
+          if-no-files-found: warn

@@ -1,5 +1,9 @@
 import { app } from 'electron'
 import { join } from 'node:path'
+import { mkdirSync } from 'node:fs'
+
+// Test distribution only: never use the installed application profile.
+export const PORTABLE_V4_TEST = true
 
 /**
  * Where this instance keeps its data. Evaluated before any other module of the main process, because
@@ -11,7 +15,11 @@ import { join } from 'node:path'
  * - unpackaged (dev server): <appData>/TuberX-dev, never the installed app's folder.
  * - packaged: Electron's default (<appData>/TuberX).
  */
-if (process.env.TUBERX_USER_DATA) app.setPath('userData', process.env.TUBERX_USER_DATA)
+if (PORTABLE_V4_TEST) {
+  const isolated = process.env.TUBERX_USER_DATA || join(app.getPath('appData'), 'TuberX-V4-test')
+  mkdirSync(isolated, { recursive: true })
+  app.setPath('userData', isolated)
+} else if (process.env.TUBERX_USER_DATA) app.setPath('userData', process.env.TUBERX_USER_DATA)
 else if (!app.isPackaged) app.setPath('userData', join(app.getPath('appData'), 'TuberX-dev'))
 
 export const USER_DATA = app.getPath('userData')
