@@ -150,6 +150,7 @@ export function run(cmd: string, args: string[], opts: RunOptions = {}): { child
     }
     const onAbort = () => kill()
     opts.signal?.addEventListener('abort', onAbort, { once: true })
+    if (opts.signal?.aborted) onAbort()
     child.on('error', (err) => {
       if (settled) return
       settled = true

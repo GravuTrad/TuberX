@@ -32,3 +32,9 @@ test('hard deadline is reported independently of the exit code', async () => {
   const result = await run(runtime,['-e','await Bun.sleep(30000)'],{timeoutMs:200}).done
   expect(result.timedOut).toBe(true)
 },15000)
+
+test('a previously cancelled signal prevents process creation', () => {
+  const ac = new AbortController()
+  ac.abort()
+  expect(() => run(runtime, ['-e', 'throw Error("must not start")'], { signal: ac.signal })).toThrow('cancelled')
+})
