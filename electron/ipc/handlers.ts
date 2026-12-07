@@ -239,6 +239,24 @@ export function registerIpc(queue: QueueManager, db: TuberDb) {
     db.removeSubs(ids)
     subsChanged()
   })
+  const checkingSubs = new Map<string, Promise<number>>()
+  const checkOne = (id: string, url: string): Promise<number> => {
+    const existing = checkingSubs.get(id)
+    if (existing) return existing
+    const task = (async () => {
+      const { media, entries } = await fetchEntries(url)
+      if (startupTasks.isClosed) return 0
+      // The subscription may have been removed or marked seen while the request was running.
+      const current = db.listSubs().find(s => s.id === id && s.url === url)
+      if (!current) return 0
+      const known = new Set(db.subKnown(id))
+      const fresh = [...new Set([...current.newUrls, ...entries.filter(u => !known.has(u))])]
+      db.updateSub(id, { title: media.playlistTitle || media.title || undefined, thumbnail: media.thumbnail, lastChecked: Date.now(), total: entries.length, fresh })
+      return fresh.length - current.newUrls.length
+    })().finally(() => checkingSubs.delete(id))
+    checkingSubs.set(id,task)
+    return task
+  }
   const checkSubs = async (ids?: string[], background = false): Promise<number> => {
     if (startupTasks.isClosed) return 0
     const subs = db.listSubs().filter((s) => !ids || ids.includes(s.id))
@@ -247,12 +265,7 @@ export function registerIpc(queue: QueueManager, db: TuberDb) {
       if (startupTasks.isClosed) break
       try {
         if (background) await startupTasks.checkpoint()
-        const { media, entries } = await fetchEntries(s.url)
-        if (startupTasks.isClosed) break
-        const known = new Set(db.subKnown(s.id))
-        const fresh = [...new Set([...s.newUrls, ...entries.filter((u) => !known.has(u))])]
-        found += fresh.length - s.newUrls.length
-        db.updateSub(s.id, { title: media.playlistTitle || media.title || undefined, thumbnail: media.thumbnail, lastChecked: Date.now(), total: entries.length, fresh })
+        found += await checkOne(s.id, s.url)
       } catch (e) {
         engineLog('subs', `${s.url}: ${(e as Error).message}`)
       }

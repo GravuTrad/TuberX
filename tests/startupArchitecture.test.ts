@@ -396,3 +396,21 @@ test('mac manifest can be sealed from changed signed bytes and detects later mut
     assert.throws(()=>verifySealedMacManifest(dir))
   } finally {cleanup()}
 })
+
+test('rollback does not overwrite a newer activation that completed during its validation', async () => {
+  const {dir,cleanup}=sandbox()
+  try {
+    const stage=join(dir,'stage')
+    mkdirSync(stage); writeFileSync(join(stage,'yt-dlp'),'first')
+    await activateGeneration(dir,stage,'yt-dlp',async()=> 'first')
+    mkdirSync(stage); writeFileSync(join(stage,'yt-dlp'),'second')
+    const second=await activateGeneration(dir,stage,'yt-dlp',async()=> 'second')
+    const gate=deferred()
+    const rollback=recoverPreviousGeneration(dir,'yt-dlp',second.path,async()=>{await gate.promise; return 'old'})
+    mkdirSync(stage); writeFileSync(join(stage,'yt-dlp'),'third')
+    const third=await activateGeneration(dir,stage,'yt-dlp',async()=> 'third')
+    gate.release()
+    assert.equal(await rollback,null)
+    assert.equal(generationCandidates(dir,'yt-dlp')[0],third.path)
+  } finally {cleanup()}
+})

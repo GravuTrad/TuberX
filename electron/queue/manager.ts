@@ -226,10 +226,10 @@ export class QueueManager extends EventEmitter {
     this.clearBotRetry(id)
     const ac = new AbortController()
     this.aborters.set(id, ac)
-    this.update(id, { status: 'fetching', error: undefined, errorKind: undefined, retryAt: undefined, retryAttempt: undefined, retryTotal: undefined })
     let retry = false
     let startAfterFetch = false
     try {
+      this.update(id, { status: 'fetching', error: undefined, errorKind: undefined, retryAt: undefined, retryAttempt: undefined, retryTotal: undefined })
       const media: MediaItem = await fetchMetadata(row.url, this.getSettings(), { signal: ac.signal })
       if (this.closing || ac.signal.aborted) return
       const formatId = pickFormat(media, row.formatId)

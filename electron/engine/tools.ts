@@ -123,15 +123,20 @@ export async function checkTool(name: CheckedTool, fresh = false): Promise<ToolS
       try {
         const beforeRuntime = name === 'yt-dlp' ? await runtimeDependencyStamp(now.path, startupTasks.signal) : undefined
         if (!unchanged(name, now)) return null
+        const spawnStarted = performance.now()
         const proc = run(now.path, VERSION_ARGS[name], { timeoutMs: name === 'yt-dlp' ? 90000 : 15000, signal: startupTasks.signal })
-        const spawnMs = performance.now() - started
+        const spawnMs = performance.now() - spawnStarted
         if (spawnMs > 250) engineLog('tools', `${name} spawn returned in ${Math.round(spawnMs)} ms`)
         const res = await proc.done
         version = parseVersion(name, res.stdout || res.stderr)
-        if (res.code !== 0) { error = tm('error.exitCode', { code: res.code ?? '?' }); failedExecution = res.code !== null && !res.orphaned && !res.stalled }
+        if (res.timedOut || res.stalled || res.orphaned) error = tm('error.generic')
+        else if (res.code !== 0) { error = tm('error.exitCode', { code: res.code ?? '?' }); failedExecution = res.code !== null }
         else if (!version) { error = tm('error.generic'); failedExecution = true; engineLog('tools', `${name}: unrecognized version output`) }
         const afterRuntime = name === 'yt-dlp' ? await runtimeDependencyStamp(now.path, startupTasks.signal) : undefined
-        if (beforeRuntime !== afterRuntime) return null
+        if (beforeRuntime !== afterRuntime) {
+          if (unchanged(name, now)) fail(name, now, 'Runtime dependencies changed during validation')
+          return null
+        }
       } catch (e) { error = (e as Error).message }
       engineLog('tools', `${name} ${error ? `check failed: ${error}` : version} in ${Math.round(performance.now() - started)} ms`)
       if (startupTasks.isClosed || !unchanged(name, now)) return null
@@ -146,7 +151,7 @@ export async function checkTool(name: CheckedTool, fresh = false): Promise<ToolS
               startupTasks.signal.throwIfAborted()
               const version = parseVersion(name, probe.stdout || probe.stderr)
               const after = fingerprint(path)
-              if (probe.code !== 0 || !version || !before || !after || !sameFile(before, after)) throw Error('previous engine failed validation')
+              if (probe.code !== 0 || probe.timedOut || probe.orphaned || probe.stalled || !version || !before || !after || !sameFile(before, after)) throw Error('previous engine failed validation')
               return { version, identity: after }
             })
             if (recovered) {

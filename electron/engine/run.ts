@@ -9,6 +9,8 @@ export interface RunResult {
   stderr: string
   /** Set when the idle watchdog killed the process for printing nothing for idleTimeoutMs. */
   stalled?: boolean
+  /** A hard deadline or explicit cancellation is not a genuine executable failure. */
+  timedOut?: boolean
   /** Set when the process did not exit after a kill and the run was given up on. */
   orphaned?: boolean
 }
@@ -108,6 +110,7 @@ export function run(cmd: string, args: string[], opts: RunOptions = {}): { child
     let giveUp: NodeJS.Timeout | undefined
     let settled = false
     let killing = false
+    let timedOut = false
     const finish = (r: RunResult) => {
       if (settled) return
       settled = true
@@ -116,7 +119,7 @@ export function run(cmd: string, args: string[], opts: RunOptions = {}): { child
       if (giveUp) clearTimeout(giveUp)
       opts.signal?.removeEventListener('abort', onAbort)
       if (r.code === 0 && !killing && !opts.signal?.aborted) observeToolSuccess(observed)
-      resolve(r)
+      resolve(timedOut ? { ...r, timedOut: true } : r)
     }
     // A kill must always end the run. Tree kill first; if the process is still there after 5 s, a hard
     // kill of the parent and the run is declared over (an orphaned aria2c or ffmpeg cannot hold the UI).
@@ -135,7 +138,7 @@ export function run(cmd: string, args: string[], opts: RunOptions = {}): { child
         }, 5000)
     }
     const idleLimit = () => (typeof opts.idleTimeoutMs === 'function' ? opts.idleTimeoutMs() : opts.idleTimeoutMs ?? 0)
-    if (opts.timeoutMs) timer = setTimeout(kill, opts.timeoutMs)
+    if (opts.timeoutMs) timer = setTimeout(() => { timedOut = true; kill() }, opts.timeoutMs)
     if (opts.idleTimeoutMs) {
       idle = setInterval(() => {
         const limit = idleLimit()
