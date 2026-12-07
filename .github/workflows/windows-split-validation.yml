@@ -1,0 +1,92 @@
+name: Validate independent startup contributions on Windows
+on:
+  push:
+    branches: [windows-split-validation]
+permissions:
+  contents: read
+jobs:
+  validate:
+    if: github.repository == 'GravuTrad/TuberX'
+    runs-on: windows-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: queue
+            ref: e8fa9bc87ee31d5c5505ec2f507e6a422a146102
+          - variant: cache
+            ref: d6fe7be335a8f136b605d379887b7ac0d837e8bd
+          - variant: zip
+            ref: a3afc541b6c3c9037c9e02f63dab1e0ea5065b9e
+    env:
+      CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+      VARIANT: ${{ matrix.variant }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ matrix.ref }}
+          path: candidate
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          ref: windows-split-validation
+          path: harness
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          ref: f12b65495c041ccd536c79c244b1354343943026
+          path: portable-tests
+          sparse-checkout: |
+            tests/run.test.ts
+            tests/spawn-safety.test.ts
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+      - name: Native Windows tests (two pre-existing Unix-only fixtures adapted)
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          Copy-Item portable-tests/tests/run.test.ts candidate/tests/run.test.ts -Force
+          Copy-Item portable-tests/tests/spawn-safety.test.ts candidate/tests/spawn-safety.test.ts -Force
+          Push-Location candidate
+          bun install --frozen-lockfile
+          bun run typecheck
+          bun test
+          bun scripts/i18n-check.ts
+          Pop-Location
+      - name: Fetch engine binaries and package
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          New-Item -ItemType Directory -Force validation | Out-Null
+          Push-Location candidate
+          $env:Path = "$env:SystemRoot\System32;$env:Path;C:\Program Files\Git\usr\bin"
+          bun scripts/fetch-tools.ts win32
+          bun scripts/fetch-pot.ts
+          if ($env:VARIANT -eq 'zip') {
+            bun run build:win:zip
+          } else {
+            & ../harness/benchmarks/instrument-split.ps1
+            bun x vite build
+            bun x electron-builder --win --x64 --dir --publish never
+          }
+          Pop-Location
+      - name: Execute focused integration tests
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          & ./harness/benchmarks/validate-split.ps1
+      - name: Upload diagnostics
+        if: always()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: Windows-validation-${{ matrix.variant }}
+          path: validation/
+          if-no-files-found: warn
+          retention-days: 7
