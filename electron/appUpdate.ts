@@ -1,5 +1,6 @@
 import { app, autoUpdater as nativeUpdater, powerMonitor, shell } from 'electron'
 import { autoUpdater } from 'electron-updater'
+import { PORTABLE_V5_TEST } from './userData'
 import { createHash } from 'node:crypto'
 import { createWriteStream, existsSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
@@ -97,6 +98,7 @@ export function updateInstallMode(): Promise<InstallMode> {
 
 /** True when "Install" updates in place (as opposed to opening the release page). */
 export async function canInstallInPlace(): Promise<boolean> {
+  if (PORTABLE_V5_TEST) return false
   return !inPlaceFailed && (await updateInstallMode()).kind !== 'manual'
 }
 
@@ -118,6 +120,7 @@ export function newer(a: string, b: string): boolean {
 
 /** Ask GitHub for the latest release; resolves to the new version or null when current. */
 export async function checkForUpdate(manual = false): Promise<UpdateStatus> {
+  if (PORTABLE_V5_TEST) return status
   if (status.state === 'checking' || status.state === 'downloading' || status.state === 'ready') return status
   lastCheckAt = Date.now()
   set({ state: 'checking', error: undefined })
@@ -160,6 +163,7 @@ export async function checkForUpdate(manual = false): Promise<UpdateStatus> {
 
 /** Install button: download and restart into the new version, or open the release page for a manual install. */
 export async function installUpdate(): Promise<void> {
+  if (PORTABLE_V5_TEST) return
   if (status.state === 'ready') return restartNow()
   if (status.state !== 'available') return
   if (!(await canInstallInPlace())) {
@@ -313,6 +317,7 @@ function swapPortableAndRelaunch(exe: string, staging: string): void {
 
 /** Portable build: delete the exe parked by the last self-update and any half-finished download. */
 export function cleanupPortableUpdate(): void {
+  if (PORTABLE_V5_TEST) return
   if (!portableExe) return
   const parked = parkedExePath(portableExe)
   const attempt = (left: number) => {
@@ -334,6 +339,7 @@ export function cleanupPortableUpdate(): void {
  */
 let launchScheduleGeneration = 0
 export function scheduleUpdateChecks(launch = true): void {
+  if (PORTABLE_V5_TEST) return
   const generation = ++launchScheduleGeneration
   if (timer) clearInterval(timer)
   timer = undefined
