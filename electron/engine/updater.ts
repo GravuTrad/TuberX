@@ -3,7 +3,7 @@ import { spawn } from 'node:child_process'
 import { join } from 'node:path'
 import { resolveTool, userBinDir } from './paths'
 import { run } from './run'
-import { checkTool } from './tools'
+import { checkTool, rememberInstalledVersion } from './tools'
 import { sysTool } from './systools'
 import { ENGINE_RELEASE_PREFIX, verifyEngineDownload } from './checksum'
 import { engineLog } from './log'
@@ -115,7 +115,9 @@ async function runEngineUpdate(log: (m: string) => void): Promise<{ updated: boo
   rmSync(target, { recursive: true, force: true })
   rmSync(join(dir, `yt-dlp${exe}`), { force: true }) // pre-0.2.7 single-file copy
   renameSync(staging, target)
-  return { updated: true, version: probe.stdout.trim() }
+  const version = probe.stdout.split(/\r?\n/)[0].trim()
+  rememberInstalledVersion('yt-dlp', join(target, `yt-dlp${exe}`), version)
+  return { updated: true, version }
 }
 
 /**

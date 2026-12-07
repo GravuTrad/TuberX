@@ -24,6 +24,6 @@ export function sameFile(a: ToolFingerprint, b: ToolFingerprint): boolean {
 
 /** The remembered version when the file on disk is the one that was checked; otherwise null (start it). */
 export function cachedVersion(entry: CachedTool | undefined, now: ToolFingerprint | null): string | null {
-  if (!entry || !now || !entry.version) return null
+  if (!entry || !now || typeof entry.version !== 'string' || !entry.version) return null
   return sameFile(entry, now) ? entry.version : null
 }
