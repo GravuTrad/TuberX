@@ -17,13 +17,13 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: latest
-      - name: Download exact previously validated V4 ZIP
+      - name: Download exact previously validated V5 ZIP
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
-          gh run download 47737996099 --repo GravuTrad/TuberX --name TuberX-V4-Portable-ZIP-Windows-x64 --dir app
+          gh run download 47738024397 --repo GravuTrad/TuberX --name TuberX-V5-Portable-ZIP-Windows-x64 --dir app
       - name: Run real update, failure injection, restart and rollback
         shell: pwsh
         env:
