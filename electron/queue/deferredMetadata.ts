@@ -5,6 +5,7 @@ export class DeferredMetadata {
   private pending = new Set<string>()
   private started = false
   private closed = false
+  constructor(private report: (id: string, error: unknown) => void = () => {}) {}
   add(id: string): void { if (!this.closed) this.pending.add(id) }
   delete(id: string): boolean { return this.pending.delete(id) }
   close(): void { this.closed = true; this.pending.clear() }
@@ -18,7 +19,8 @@ export class DeferredMetadata {
       const id = this.pending.values().next().value
       if (id === undefined) return
       this.pending.delete(id)
-      await fetch(id)
+      try { await fetch(id) }
+      catch (error) { try { this.report(id, error) } catch { /* continue with the other rows */ } }
     }
   }
 }

@@ -67,7 +67,10 @@ export class QueueManager extends EventEmitter {
   private autoStart = new Set<string>()
   private active = 0
   private getSettings: () => Settings
-  private restoredPending = new DeferredMetadata()
+  private restoredPending = new DeferredMetadata((id, error) => {
+    engineLog(id, `restored metadata failed: ${String(error)}`)
+    if (!this.closing) this.update(id, { status: 'failed', error: String(error) })
+  })
   private closing = false
 
   /** True while any download is running (an app update waits for it before restarting on its own). */
@@ -225,10 +228,10 @@ export class QueueManager extends EventEmitter {
     this.clearBotRetry(id)
     const ac = new AbortController()
     this.aborters.set(id, ac)
-    this.update(id, { status: 'fetching', error: undefined, errorKind: undefined, retryAt: undefined, retryAttempt: undefined, retryTotal: undefined })
     let retry = false
     let startAfterFetch = false
     try {
+      this.update(id, { status: 'fetching', error: undefined, errorKind: undefined, retryAt: undefined, retryAttempt: undefined, retryTotal: undefined })
       const media: MediaItem = await fetchMetadata(row.url, this.getSettings(), { signal: ac.signal })
       if (this.closing || ac.signal.aborted) return
       const formatId = pickFormat(media, row.formatId)
