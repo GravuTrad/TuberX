@@ -26,3 +26,10 @@ describe('remembered tool versions (#5)', () => {
     expect(sameFile(ffmpeg, { ...ffmpeg, mtimeMs: 0 })).toBe(false)
   })
 })
+
+test('inode, ctime and dependency directory changes invalidate an earlier observation', () => {
+  const entry = { ...ffmpeg, version: '7.1', ino: 1, ctimeMs: 42, dependencies: 'one' }
+  expect(cachedVersion(entry, {...entry, ino: 2})).toBeNull()
+  expect(cachedVersion(entry, {...entry, ctimeMs: 43})).toBeNull()
+  expect(cachedVersion(entry, {...entry, dependencies: 'two'})).toBeNull()
+})

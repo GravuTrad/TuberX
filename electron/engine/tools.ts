@@ -1,6 +1,7 @@
 import type { ToolStatus } from '../../shared/types'
 import { potDir, resolveTool, TOOL_NAMES, type ToolName } from './paths'
-import { existsSync, statSync } from 'node:fs'
+import { existsSync } from 'node:fs'
+import { fingerprint } from './toolIdentity'
 import { join } from 'node:path'
 import Store from 'electron-store'
 import { run } from './run'
@@ -24,15 +25,6 @@ function cache() {
   return (store ??= new Store<Partial<Record<CheckedTool, CachedTool>>>({ name: 'tool-versions', clearInvalidConfig: true }))
 }
 
-function fingerprint(path: string): ToolFingerprint | null {
-  try {
-    const s = statSync(path)
-    return { path, size: s.size, mtimeMs: s.mtimeMs }
-  } catch {
-    return null
-  }
-}
-
 function parseVersion(name: CheckedTool, out: string): string | undefined {
   const first = out.split(/\r?\n/)[0] ?? ''
   switch (name) {
@@ -54,13 +46,19 @@ export function holdToolStartsUntil(gate: Promise<void>): void {
   startupGate = gate
 }
 
-const probes = new ProbeQueue<string, ToolStatus>()
+const probes = new ProbeQueue<string, ToolStatus | null>()
+const invalidated = new Set<CheckedTool>()
 function readCached(name: CheckedTool, before: ToolFingerprint | null): string | null {
+  if (invalidated.has(name)) return null
   try { return cachedVersion(cache().get(name), before) } catch { return null }
 }
 function remember(name: CheckedTool, identity: ToolFingerprint, version: string): void {
   // A cache write failure is not a tool execution failure.
-  try { cache().set(name, { ...identity, version }) } catch { /* best effort */ }
+  try { cache().set(name, { ...identity, version }); invalidated.delete(name) } catch { /* best effort */ }
+}
+function forget(name: CheckedTool): void {
+  invalidated.add(name)
+  try { cache().delete(name) } catch { /* ignore a stale persistent entry for this session */ }
 }
 export function rememberInstalledVersion(name: CheckedTool, path: string, version: string): void {
   if (resolveTool(name) !== path) return
@@ -82,14 +80,14 @@ export async function checkTool(name: CheckedTool, fresh = false): Promise<ToolS
     const nowPath = resolveTool(name)
     const now = nowPath ? fingerprint(nowPath) : null
     if (!before || !now || !sameFile(before, now)) continue
+    if (!fresh) {
+      const version = readCached(name, now)
+      if (version) return { name, path, version, ok: true }
+    }
     const status = await probes.run(JSON.stringify([name, now]), async () => {
       const currentPath = resolveTool(name)
       const current = currentPath ? fingerprint(currentPath) : null
-      if (!current || !sameFile(now, current)) return { name, path, ok: false }
-      if (!fresh) {
-        const version = readCached(name, current)
-        if (version) return { name, path, version, ok: true }
-      }
+      if (!current || !sameFile(now, current)) return null
       const started = performance.now()
       try {
         const res = await run(path, VERSION_ARGS[name], { timeoutMs: name === 'yt-dlp' ? 90000 : 15000 }).done
@@ -98,16 +96,22 @@ export async function checkTool(name: CheckedTool, fresh = false): Promise<ToolS
         engineLog('tools', `${name} ${version ?? '?'} checked in ${Math.round(performance.now() - started)} ms`)
         const afterPath = resolveTool(name)
         const after = afterPath ? fingerprint(afterPath) : null
-        if (ok && version && after && sameFile(current, after)) remember(name, after, version)
-        return { name, path, version, ok, error: res.code === 0 ? undefined : tm('error.exitCode', { code: res.code ?? '?' }) }
+        if (!after || !sameFile(current, after)) return null
+        if (ok && version) remember(name, after, version)
+        else forget(name)
+        return { name, path, version, ok, error: ok ? undefined : res.code === 0 ? tm('error.generic') : tm('error.exitCode', { code: res.code ?? '?' }) }
       } catch (e) {
         engineLog('tools', `${name} check failed: ${(e as Error).message}`)
+        const afterPath = resolveTool(name)
+        const after = afterPath ? fingerprint(afterPath) : null
+        if (!after || !sameFile(current, after)) return null
+        forget(name)
         return { name, path, ok: false, error: (e as Error).message }
       }
     })
     const afterPath = resolveTool(name)
     const after = afterPath ? fingerprint(afterPath) : null
-    if (after && sameFile(now, after)) return status
+    if (status && after && sameFile(now, after)) return status
   }
   return { name, path: resolveTool(name) ?? '', ok: false, error: tm('tool.notFound') }
 }
