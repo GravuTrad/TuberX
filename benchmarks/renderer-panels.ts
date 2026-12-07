@@ -34,7 +34,9 @@ try {
     if(!opened)throw Error('Deferred panel did not render: '+label)
     console.log('PASS: '+label+' rendered')
     await evaluate("(()=>{const b=[...document.querySelectorAll('header button')].find(x=>[x.title,x.getAttribute('aria-label')].some(s=>s&&s.toLowerCase().includes("+JSON.stringify(label)+")));b?.click()})()")
-    await Bun.sleep(250)
+    let closed=false
+    for(let i=0;i<100;i++){if(await evaluate("!document.querySelector('aside')")){closed=true;break}await Bun.sleep(100)}
+    if(!closed)throw Error('Panel did not close: '+label)
   }
 }finally{ws.close()}
 export {}
