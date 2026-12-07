@@ -35,7 +35,7 @@ module.exports = async function afterAllArtifactBuild(result) {
       // notarytool exits 0 even when Apple answers "Invalid"; stapling fails in that case, which fails the build.
       execFileSync('xcrun', ['stapler', 'staple', file], { stdio: 'inherit' })
       execFileSync('xcrun', ['stapler', 'validate', file], { stdio: 'inherit' })
-    } else if (/-Portable-.*\.exe$/.test(basename(file))) {
+    } else if (/-Portable-.*\.exe$/.test(basename(file)) || /-Portable-ZIP-.*\.zip$/.test(basename(file))) {
       const out = `${file}.sha256`
       writeFileSync(out, `${await sha256File(file)}  ${basename(file)}\n`)
       console.log(`  • wrote ${basename(out)}`)

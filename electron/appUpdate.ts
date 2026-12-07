@@ -1,7 +1,7 @@
 import { app, autoUpdater as nativeUpdater, powerMonitor, shell } from 'electron'
 import { autoUpdater } from 'electron-updater'
 import { createHash } from 'node:crypto'
-import { createWriteStream, existsSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
+import { createWriteStream, existsSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { UPDATE_CHECK_MS, type UpdateStatus } from '../shared/types'
 import { getSettings } from './settings'
@@ -10,7 +10,7 @@ import { engineLog } from './queue/manager'
 import { tm } from './i18n'
 import { run } from './engine/run'
 import { sysTool } from './engine/systools'
-import { installMode, isDeveloperIdSigned, parkedExePath, portableAssets, verifyReleaseFile, type InstallMode, type ReleaseAsset } from './updatePlan'
+import { installMode, readZipDistribution, isDeveloperIdSigned, parkedExePath, portableAssets, verifyReleaseFile, type InstallMode, type ReleaseAsset } from './updatePlan'
 
 /**
  * App updates. The source of truth is GitHub Releases (DRAZY/TuberX): a check 15 s after every launch, then
@@ -86,6 +86,7 @@ export function updateInstallMode(): Promise<InstallMode> {
       platform: process.platform,
       packaged: app.isPackaged,
       portableExe,
+      zipDistribution: process.platform === 'win32' && app.isPackaged && readZipDistribution(() => readFileSync(join(app.getAppPath(), 'package.json'), 'utf8')),
       developerIdSigned: process.platform === 'darwin' && app.isPackaged ? await macDeveloperIdSigned() : undefined,
       portableDirWritable: portableExe ? dirWritable(dirname(portableExe)) : undefined,
     })

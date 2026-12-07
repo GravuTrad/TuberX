@@ -24,6 +24,8 @@ export interface InstallEnv {
   packaged: boolean
   /** Windows portable: the exe the user started (PORTABLE_EXECUTABLE_FILE), else undefined. */
   portableExe?: string
+  /** Extract-once ZIP builds have no installer or self-extracting launcher to replace. */
+  zipDistribution?: boolean | 'unknown'
   /** macOS: is the running bundle signed with our Developer ID? */
   developerIdSigned?: boolean
   /** Windows portable: can TuberX write next to its exe? */
@@ -33,6 +35,7 @@ export interface InstallEnv {
 export function installMode(env: InstallEnv): InstallMode {
   if (!env.packaged) return { kind: 'manual', reason: 'dev' }
   if (env.platform === 'win32') {
+    if (env.zipDistribution === true || env.zipDistribution === 'unknown') return { kind: 'manual', reason: 'unsupported' }
     if (!env.portableExe) return { kind: 'installer' }
     return env.portableDirWritable ? { kind: 'portable' } : { kind: 'manual', reason: 'readonly' }
   }
@@ -92,4 +95,14 @@ export function verifyReleaseFile(actualSha256: string, fileName: string, sumsTe
 /** Where the portable exe being replaced is parked until the next start deletes it. */
 export function parkedExePath(exe: string): string {
   return `${exe}.old`
+}
+
+/** A missing/corrupt distribution record must never select an automatic installer. */
+export function readZipDistribution(read: () => string): boolean | 'unknown' {
+  try {
+    const data: unknown = JSON.parse(read())
+    if (!data || typeof data !== 'object' || Array.isArray(data)) return 'unknown'
+    const marker = (data as { tuberxDistribution?: unknown }).tuberxDistribution
+    return marker === 'zip' ? true : marker === undefined ? false : 'unknown'
+  } catch { return 'unknown' }
 }
