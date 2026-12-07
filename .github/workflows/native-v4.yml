@@ -1,0 +1,116 @@
+name: Native V4 validation (fork only)
+on:
+  push:
+    branches: [windows-macos-v4-validation]
+permissions:
+  contents: read
+jobs:
+  windows:
+    if: github.repository == 'GravuTrad/TuberX'
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+      - name: Native tests
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          bun install --frozen-lockfile
+          bun run typecheck
+          bun test
+          bun scripts/i18n-check.ts
+      - name: Build with real Windows engines
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          New-Item -ItemType Directory -Force validation | Out-Null
+          $env:Path = "$env:SystemRoot\System32;$env:Path;C:\Program Files\Git\usr\bin"
+          bun scripts/fetch-tools.ts win32
+          bun scripts/fetch-pot.ts
+          bun x vite build
+          bun x electron-builder --win --x64 --dir --publish never
+      - name: Validate manifest and fresh / warm launches
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $root = (Resolve-Path release/win-unpacked/resources/bin).Path
+          $m = Get-Content "$root/tool-manifest.json" -Raw | ConvertFrom-Json
+          if ($m.platform -ne 'win32' -or $m.arch -ne 'x64' -or @($m.tools.PSObject.Properties).Count -ne 4) { throw 'Manifest incomplete' }
+          foreach ($entry in $m.tools.PSObject.Properties) {
+            $p = Join-Path $root $entry.Value.file
+            if ((Get-FileHash $p -Algorithm SHA256).Hash -ne $entry.Value.sha256) { throw "Wrong digest $p" }
+          }
+          Copy-Item "$root/tool-manifest.json" validation/
+          $env:TUBERX_USER_DATA = Join-Path $env:RUNNER_TEMP 'tuberx-v4'
+          New-Item -ItemType Directory -Force $env:TUBERX_USER_DATA | Out-Null
+          @{settings=@{settingsVersion=14;autoUpdateEngine=$false;updateCheckEvery='never';potHelper='off';destination=(Join-Path $env:TUBERX_USER_DATA 'downloads')}} |
+            ConvertTo-Json -Depth 4 | Set-Content (Join-Path $env:TUBERX_USER_DATA 'settings.json')
+          $exe = (Resolve-Path release/win-unpacked/TuberX.exe).Path
+          $log = Join-Path $env:TUBERX_USER_DATA 'logs/engine.log'
+          foreach ($i in 1,2) {
+            if (Test-Path $log) { Remove-Item $log }
+            $sw = [Diagnostics.Stopwatch]::StartNew()
+            $p = Start-Process $exe -PassThru
+            try {
+              $ready = $false
+              while ($sw.Elapsed.TotalSeconds -lt 90) {
+                if ((Test-Path $log) -and (@(Get-Content $log) -match 'renderer frame opportunity')) { $ready=$true; break }
+                Start-Sleep -Milliseconds 100
+              }
+              if (!$ready) { throw 'No renderer readiness signal' }
+              Write-Host "V4 trial $i frame observed in $($sw.ElapsedMilliseconds) ms"
+              Start-Sleep -Seconds 15
+              $lines = @(Get-Content $log)
+              if ($lines -match 'uncaught:|renderer gone:|GPU process gone:|page failed to load:|\[tools\].* (in|checked in) \d+ ms') { throw 'Fatal event or unexpected version probe' }
+            } finally {
+              Get-Process -Name TuberX -ErrorAction SilentlyContinue | ForEach-Object { if ($_.MainWindowHandle -ne 0) { [void]$_.CloseMainWindow() } }
+              Start-Sleep -Seconds 2
+              Get-Process -Name TuberX -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+              if (Test-Path $log) { Copy-Item $log "validation/trial-$i.log" }
+            }
+          }
+          Write-Host 'PASS: four manifest digests, two actual launches, no unexpected version probes'
+      - uses: actions/upload-artifact@v7.0.2
+        if: always()
+        with:
+          name: v4-windows-diagnostics
+          path: validation/
+          if-no-files-found: warn
+  mac-sign:
+    if: github.repository == 'GravuTrad/TuberX'
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+      - name: Native macOS tests
+        run: |
+          bun install --frozen-lockfile
+          bun run typecheck
+          bun test
+          bun scripts/i18n-check.ts
+      - name: Exercise actual signing hook on disposable native Mach-O bundle
+        run: bash benchmarks/macos-manifest-fixture.sh
+      - uses: actions/upload-artifact@v7.0.2
+        if: always()
+        with:
+          name: v4-macos-signing-diagnostics
+          path: validation/
+          if-no-files-found: warn
