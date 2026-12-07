@@ -406,6 +406,7 @@ export interface TuberXApi {
     encoders(): Promise<{ h264: string | null; h265: string | null }>
   }
   app: {
+    rendererReady(painted?: boolean): Promise<void>
     info(): Promise<AppInfo>
   }
   update: {
