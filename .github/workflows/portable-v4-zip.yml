@@ -4,6 +4,7 @@ on:
     branches: [portable-v4-zip-test]
 permissions:
   contents: read
+  actions: read
 jobs:
   windows:
     if: github.repository == 'GravuTrad/TuberX'
@@ -29,16 +30,30 @@ jobs:
           bun run typecheck
           bun test
           bun scripts/i18n-check.ts
-      - name: Build with real Windows engines
+      - name: Reuse original V4 engine and helper payload
         shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
-          New-Item -ItemType Directory -Force validation | Out-Null
-          $env:Path = "$env:SystemRoot\System32;$env:Path;C:\Program Files\Git\usr\bin"
-          bun scripts/fetch-tools.ts win32
-          bun scripts/fetch-pot.ts
+          gh run download 47730133347 --repo GravuTrad/TuberX --name TuberX-V4-Portable-ZIP-Windows-x64 --dir baseline
+          New-Item -ItemType Directory -Force resources/bin/win32,resources/pot,validation | Out-Null
+          Copy-Item baseline/resources/bin/* resources/bin/win32/ -Recurse -Force
+          Copy-Item baseline/resources/pot/plugins resources/pot/ -Recurse -Force
+          Copy-Item baseline/resources/pot/server resources/pot/ -Recurse -Force
+          Move-Item resources/pot/server/node_modules resources/pot/node_modules-win32
           bun x vite build
           bun x electron-builder --win --x64 --dir --publish never
+          $ref = (Resolve-Path baseline/resources).Path
+          $new = (Resolve-Path release/win-unpacked/resources).Path
+          foreach ($dir in 'bin','pot') {
+            foreach ($file in Get-ChildItem (Join-Path $ref $dir) -File -Recurse) {
+              $rel = [IO.Path]::GetRelativePath($ref,$file.FullName)
+              if ($file.Name -eq 'tool-manifest.json') { continue }
+              if ((Get-FileHash $file.FullName -Algorithm SHA256).Hash -ne (Get-FileHash (Join-Path $new $rel) -Algorithm SHA256).Hash) { throw "Engine/helper payload mismatch: $rel" }
+            }
+          }
+          Write-Host 'PASS: Original and revised V4 engine/helper resources byte-identical'
       - name: Validate manifest and fresh / warm launches
         shell: pwsh
         run: |
