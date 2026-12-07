@@ -1,3 +1,4 @@
+import { isMetadataCancellation } from './metadataCancel'
 import { EventEmitter } from 'node:events'
 import { randomUUID } from 'node:crypto'
 import { basename, extname, join } from 'node:path'
@@ -335,7 +336,7 @@ export class QueueManager extends EventEmitter {
   cancel(id: string) {
     const row = this.rows.find((r) => r.id === id)
     if (!row) return
-    if (this.restoredPending.delete(id) || row.status === 'fetching' || (row.status === 'cancelled' && !row.media)) {
+    if (isMetadataCancellation(row.status, !!row.media, this.restoredPending.delete(id))) {
       // Metadata cancellation must not leave a phantom fetching row or cancel a later retry.
       this.autoStart.delete(id)
       this.clearBotRetry(id)
