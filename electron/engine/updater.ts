@@ -8,7 +8,7 @@ import { sysTool } from './systools'
 import { ENGINE_RELEASE_PREFIX, verifyEngineDownload } from './checksum'
 import { engineLog } from './log'
 import { activateGeneration } from './engineGeneration'
-import { fingerprint } from './toolIdentity'
+import { fingerprint, runtimeDependencyStamp } from './toolIdentity'
 import { sameFile } from './toolCache'
 import { startupTasks } from './startupTasks'
 
@@ -116,14 +116,16 @@ async function runEngineUpdate(log: (m: string) => void): Promise<{ updated: boo
   // Validate once at the final path while the previous engine remains active.
   const { result } = await activateGeneration(dir, staging, `yt-dlp${exe}`, async (candidate) => {
     const before = fingerprint(candidate)
+    const runtimeBefore = await runtimeDependencyStamp(candidate, startupTasks.signal)
     const probe = await run(candidate, ['--version'], { timeoutMs: 90000, signal: startupTasks.signal }).done
     startupTasks.signal.throwIfAborted()
     const version = probe.stdout.split(/\r?\n/)[0].trim()
     const after = fingerprint(candidate)
-    if (probe.code !== 0 || version !== latest.version || !before || !after || !sameFile(before, after)) throw new Error('downloaded yt-dlp failed validation')
-    return { version, identity: after }
+    const runtimeStamp = await runtimeDependencyStamp(candidate, startupTasks.signal)
+    if (probe.code !== 0 || probe.timedOut || probe.orphaned || probe.stalled || version !== latest.version || !before || !after || !sameFile(before, after) || runtimeStamp !== runtimeBefore) throw new Error('downloaded yt-dlp failed validation')
+    return { version, identity: after, runtimeStamp }
   })
-  rememberInstalledVersion('yt-dlp', result.identity, result.version)
+  rememberInstalledVersion('yt-dlp', result.identity, result.version, result.runtimeStamp)
   return { updated: true, version: result.version }
 }
 

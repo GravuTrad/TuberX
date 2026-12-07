@@ -10,7 +10,7 @@ describe('run() idle watchdog', () => {
   test('kills a silent process tree and reports stalled', async () => {
     const started = Date.now()
     // A parent that starts a silent child of its own, prints once and then waits: both must be gone afterwards.
-    const script = `const c = Bun.spawn(['/bin/sleep', '300'], { stdio: ['ignore', 'ignore', 'ignore'] }); console.log('started'); await c.exited`
+    const script = `const c = Bun.spawn([process.execPath, '-e', 'await Bun.sleep(300000)'], { stdio: ['ignore', 'ignore', 'ignore'] }); console.log('started'); await c.exited`
     const { child, done } = run(runtime, ['-e', script], { idleTimeoutMs: 1500 })
     const res = await done
     expect(res.stalled).toBe(true)
@@ -27,3 +27,8 @@ describe('run() idle watchdog', () => {
     expect(res.code).toBe(0)
   }, 20000)
 })
+
+test('hard deadline is reported independently of the exit code', async () => {
+  const result = await run(runtime,['-e','await Bun.sleep(30000)'],{timeoutMs:200}).done
+  expect(result.timedOut).toBe(true)
+},15000)

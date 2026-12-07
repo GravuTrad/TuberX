@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { mkdir } from 'node:fs/promises'
 import { parseDeepLink } from '../shared/urls'
 import { TuberDb } from './db/database'
-import { inspectAllTools } from './engine/tools'
+import { inspectAllTools, auditCachedRuntime } from './engine/tools'
 import { onToolChange } from './engine/toolRuntime'
 import { startupTasks } from './engine/startupTasks'
 import { retiredAtLaunch, pruneRetired } from './engine/engineGeneration'
@@ -296,6 +296,7 @@ app.whenReady().then(async () => {
     const removed = await pruneRetired(userBinDir(), await retired, startupTasks.signal)
     if (removed) engineLog('engine', 'pruned ' + removed + ' retired engine generations')
   }, 3)
+  startupTasks.schedule(auditCachedRuntime, 3, 30000, 'runtime-audit')
   startupTasks.schedule(cleanupPortableUpdate, 2)
   scheduleUpdateChecks()
   handleArgv(process.argv)

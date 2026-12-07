@@ -56,9 +56,9 @@ function fail(name: CheckedTool, identity: ToolFingerprint, error: string): void
   notifyToolChange()
   try { cache().delete(name) } catch (e) { engineLog('tools', `cache delete failed: ${(e as Error).message}`) }
 }
-export function rememberInstalledVersion(name: CheckedTool, validated: ToolFingerprint | null, version: string): void {
+export function rememberInstalledVersion(name: CheckedTool, validated: ToolFingerprint | null, version: string, runtimeStamp?: string): void {
   const now = current(name)
-  if (now && validated && sameFile(now, validated) && version) remember(name, { ...now, version })
+  if (now && validated && sameFile(now, validated) && version) remember(name, { ...now, version, runtimeStamp, source: 'probe' })
 }
 function parseVersion(name: CheckedTool, out: string): string | undefined {
   const first = out.split(/\r?\n/)[0] ?? ''
@@ -81,7 +81,7 @@ export function inspectTool(name: CheckedTool): ToolStatus {
   const failed = failures.get(name)
   if (!success && failed && sameFile(failed.identity, now)) return { name, path: now.path, ok: false, error: failed.error }
   return { name, path: now.path, version: version ?? bundledVersion(name, now), ok: true,
-    verification: success ? 'verified' : version && remembered.get(name)?.source !== 'manifest' ? 'previous' : 'unverified' }
+    verification: success ? 'verified' : version && (remembered.get(name)?.source === 'probe' || remembered.get(name)?.source === undefined) ? 'previous' : 'unverified' }
 }
 /** Only the updater needs confirmed version data without a current execution. Never use an advisory version for it. */
 export async function knownToolVersion(name: CheckedTool): Promise<string | null> {
@@ -120,6 +120,7 @@ export async function checkTool(name: CheckedTool, fresh = false): Promise<ToolS
       let version: string | undefined
       let error: string | undefined
       let failedExecution = false
+      let runtimeStamp: string | undefined
       try {
         const beforeRuntime = name === 'yt-dlp' ? await runtimeDependencyStamp(now.path, startupTasks.signal) : undefined
         if (!unchanged(name, now)) return null
@@ -133,6 +134,7 @@ export async function checkTool(name: CheckedTool, fresh = false): Promise<ToolS
         else if (res.code !== 0) { error = tm('error.exitCode', { code: res.code ?? '?' }); failedExecution = res.code !== null }
         else if (!version) { error = tm('error.generic'); failedExecution = true; engineLog('tools', `${name}: unrecognized version output`) }
         const afterRuntime = name === 'yt-dlp' ? await runtimeDependencyStamp(now.path, startupTasks.signal) : undefined
+        runtimeStamp = afterRuntime
         if (beforeRuntime !== afterRuntime) {
           if (unchanged(name, now)) fail(name, now, 'Runtime dependencies changed during validation')
           return null
@@ -164,7 +166,7 @@ export async function checkTool(name: CheckedTool, fresh = false): Promise<ToolS
         return { name, path: now.path, ok: false, error: message } as ToolStatus
       }
       observeToolSuccess(now)
-      remember(name, { ...now, version })
+      remember(name, { ...now, version, runtimeStamp, source: 'probe' })
       return { name, path: now.path, version, ok: true, verification: 'verified' } as ToolStatus
     })
     if (result && unchanged(name, now)) return result
@@ -183,4 +185,21 @@ export async function checkAllTools(fresh = true): Promise<ToolStatus[]> {
   await Promise.all(TOOL_NAMES.map(name => checkTool(name, fresh)))
   // Take a fresh snapshot after the last probe; an update may have retired an earlier result.
   return inspectAllTools()
+}
+
+/** Check past runtime evidence well after initial rendering, without starting an executable.
+ * A changed dependency invalidates the historical health observation, not the known executable version.
+ */
+export async function auditCachedRuntime(): Promise<void> {
+  const name = 'yt-dlp'
+  const now = current(name)
+  if (!now) return
+  const version = readVersion(name, now)
+  const entry = remembered.get(name)
+  if (!version || !entry?.runtimeStamp) return
+  const stamp = await runtimeDependencyStamp(now.path, startupTasks.signal)
+  if (startupTasks.isClosed || !unchanged(name, now) || remembered.get(name) !== entry || stamp === entry.runtimeStamp) return
+  forgetSuccess(now.path)
+  remember(name, { ...now, version, source: 'metadata' })
+  engineLog('tools', 'yt-dlp runtime dependencies changed; previous health evidence invalidated')
 }

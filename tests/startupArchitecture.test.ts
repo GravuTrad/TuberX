@@ -414,3 +414,17 @@ test('rollback does not overwrite a newer activation that completed during its v
     assert.equal(generationCandidates(dir,'yt-dlp')[0],third.path)
   } finally {cleanup()}
 })
+
+test('retired directory age alone does not bypass the retirement grace period', async () => {
+  const {dir,cleanup}=sandbox()
+  try {
+    const stage=join(dir,'stage')
+    for(let i=0;i<3;i++) {
+      mkdirSync(stage); writeFileSync(join(stage,'yt-dlp'),String(i))
+      await activateGeneration(dir,stage,'yt-dlp',async()=>i)
+    }
+    const future=Date.now()+10*86400_000
+    assert.deepEqual(await retiredAtLaunch(dir,future),[])
+    assert.equal((await retiredAtLaunch(dir,future)).length,1)
+  } finally {cleanup()}
+})

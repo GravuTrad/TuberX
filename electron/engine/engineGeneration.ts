@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { rm, readdir, lstat } from 'node:fs/promises'
+import { rm, readdir, lstat, writeFile } from 'node:fs/promises'
 
 const POINTER = 'yt-dlp.active.json'
 const ROOT = 'yt-dlp-versions'
@@ -91,7 +91,18 @@ export async function retiredAtLaunch(dir: string, now = Date.now(), graceMs = 7
       if (!e.isDirectory() || !valid(e.name) || keep.has(e.name)) continue
       try {
         const s = await lstat(join(root, e.name))
-        if (s.isDirectory() && !s.isSymbolicLink() && now - Math.max(s.mtimeMs, s.ctimeMs) >= graceMs) retired.push(e.name)
+        if (!s.isDirectory() || s.isSymbolicLink()) continue
+        // The grace period begins when the directory is first observed retired, not when it was created.
+        const marker = join(root, e.name, '.retired')
+        let stamp
+        try { stamp = await lstat(marker) }
+        catch (error) {
+          if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+            await writeFile(marker, '', { flag: 'wx' }).catch(() => {})
+          }
+          continue
+        }
+        if (stamp.isFile() && !stamp.isSymbolicLink() && now - Math.max(stamp.mtimeMs, stamp.ctimeMs) >= graceMs) retired.push(e.name)
       } catch { /* disappeared or inaccessible */ }
     }
     return retired

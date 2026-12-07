@@ -19,7 +19,8 @@ export interface ToolFingerprint {
 
 export interface CachedTool extends ToolFingerprint {
   version: string
-  source?: 'manifest' | 'probe'
+  source?: 'manifest' | 'probe' | 'metadata'
+  runtimeStamp?: string
 }
 
 export function sameFile(a: ToolFingerprint, b: ToolFingerprint): boolean {
@@ -29,6 +30,6 @@ export function sameFile(a: ToolFingerprint, b: ToolFingerprint): boolean {
 
 /** The remembered version when the file on disk is the one that was checked; otherwise null (start it). */
 export function cachedVersion(entry: CachedTool | undefined, now: ToolFingerprint | null): string | null {
-  if (!entry || !now || typeof entry.version !== 'string' || !entry.version.trim() || (entry.source !== undefined && entry.source !== 'manifest' && entry.source !== 'probe')) return null
+  if (!entry || !now || typeof entry.version !== 'string' || !entry.version.trim() || (entry.source !== undefined && entry.source !== 'manifest' && entry.source !== 'probe' && entry.source !== 'metadata')) return null
   return sameFile(entry, now) ? entry.version : null
 }
