@@ -12,6 +12,8 @@
  */
 const path = require('node:path')
 const { signAsync } = require('@electron/osx-sign')
+const { existsSync } = require('node:fs')
+const { sealMacManifest, verifySealedMacManifest } = require('./tool-manifest.cjs')
 
 const ENT_TOOL = path.join(__dirname, '..', 'build', 'entitlements.mac.tool.plist')
 const ENT_DENO = path.join(__dirname, '..', 'build', 'entitlements.mac.deno.plist')
@@ -27,7 +29,14 @@ function toolEntitlements(appPath, filePath) {
 
 module.exports = async function sign(opts) {
   const base = opts.optionsForFile
+  const root = path.join(opts.app, 'Contents', 'Resources', 'bin')
+  let sealed = false
   const optionsForFile = (filePath) => {
+    // The pinned signer signs child paths first, then opts.app. Do not edit the sealed bundle afterwards.
+    if (path.resolve(filePath) === path.resolve(opts.app) && existsSync(root)) {
+      sealMacManifest(root)
+      sealed = true
+    }
     const o = base ? base(filePath) : {}
     const ent = toolEntitlements(opts.app, filePath)
     return ent ? { ...o, entitlements: ent } : o
@@ -35,7 +44,13 @@ module.exports = async function sign(opts) {
   // Same retry electron-builder uses: the timestamp server occasionally drops a request.
   for (let attempt = 1; ; attempt++) {
     try {
-      return await signAsync({ ...opts, optionsForFile })
+      sealed = false
+      await signAsync({ ...opts, optionsForFile })
+      if (existsSync(root)) {
+        if (!sealed) throw Error('outer signing boundary not observed')
+        verifySealedMacManifest(root)
+      }
+      return
     } catch (e) {
       if (attempt >= 3) throw e
       console.warn(`  • codesign attempt ${attempt} failed (${e.message.split('\n')[0]}); retrying`)

@@ -8,7 +8,8 @@ import { app } from 'electron'
 import type { AppInfo, LaterEntry, MainEvents, Settings, Subscription } from '../../shared/types'
 import { urlKey } from '../../shared/urls'
 import type { TuberDb } from '../db/database'
-import { checkAllTools } from '../engine/tools'
+import { checkAllTools, inspectAllTools } from '../engine/tools'
+import { startupTasks } from '../engine/startupTasks'
 import { updateEngine } from '../engine/updater'
 import { hasSecret, setSecret } from '../secrets'
 import { canInstallInPlace, checkForUpdate, installUpdate, scheduleUpdateChecks, updateStatus } from '../appUpdate'
@@ -217,13 +218,14 @@ export function registerIpc(queue: QueueManager, db: TuberDb) {
   const subsChanged = () => send('subs:changed', db.listSubs())
   /** Fetch the playlist/channel flat and return its entries (url + title + thumbnail). */
   const fetchEntries = async (url: string) => {
-    const media = await fetchMetadata(url, getSettings(), { noPlaylist: false })
+    const media = await fetchMetadata(url, getSettings(), { noPlaylist: false, signal: startupTasks.signal })
     const entries = (media.entries ?? []).map((e) => e.url).filter(Boolean)
     return { media, entries }
   }
   ipcMain.handle('subs:list', () => db.listSubs())
-  ipcMain.handle('subs:add', async (_e, url: string) => {
+  ipcMain.handle('subs:add', (_e, url: string) => startupTasks.runInteractive(async () => {
     const { media, entries } = await fetchEntries(url)
+    startupTasks.signal.throwIfAborted()
     if (!media.isPlaylist) throw new Error(tm('subs.notPlaylist'))
     const sub: Subscription = {
       id: randomUUID(), url, title: media.playlistTitle || media.title || url, thumbnail: media.thumbnail,
@@ -232,29 +234,46 @@ export function registerIpc(queue: QueueManager, db: TuberDb) {
     const added = db.addSub(sub, urlKey(url), entries) // everything present now counts as seen
     subsChanged()
     return { added, title: sub.title }
-  })
+  }))
   ipcMain.handle('subs:remove', (_e, ids: string[]) => {
     db.removeSubs(ids)
     subsChanged()
   })
-  const checkSubs = async (ids?: string[]): Promise<number> => {
+  const checkingSubs = new Map<string, Promise<number>>()
+  const checkOne = (id: string, url: string): Promise<number> => {
+    const existing = checkingSubs.get(id)
+    if (existing) return existing
+    const task = (async () => {
+      const { media, entries } = await fetchEntries(url)
+      if (startupTasks.isClosed) return 0
+      // The subscription may have been removed or marked seen while the request was running.
+      const current = db.listSubs().find(s => s.id === id && s.url === url)
+      if (!current) return 0
+      const known = new Set(db.subKnown(id))
+      const fresh = [...new Set([...current.newUrls, ...entries.filter(u => !known.has(u))])]
+      db.updateSub(id, { title: media.playlistTitle || media.title || undefined, thumbnail: media.thumbnail, lastChecked: Date.now(), total: entries.length, fresh })
+      return fresh.length - current.newUrls.length
+    })().finally(() => checkingSubs.delete(id))
+    checkingSubs.set(id,task)
+    return task
+  }
+  const checkSubs = async (ids?: string[], background = false): Promise<number> => {
+    if (startupTasks.isClosed) return 0
     const subs = db.listSubs().filter((s) => !ids || ids.includes(s.id))
     let found = 0
     for (const s of subs) {
+      if (startupTasks.isClosed) break
       try {
-        const { media, entries } = await fetchEntries(s.url)
-        const known = new Set(db.subKnown(s.id))
-        const fresh = [...new Set([...s.newUrls, ...entries.filter((u) => !known.has(u))])]
-        found += fresh.length - s.newUrls.length
-        db.updateSub(s.id, { title: media.playlistTitle || media.title || undefined, thumbnail: media.thumbnail, lastChecked: Date.now(), total: entries.length, fresh })
+        if (background) await startupTasks.checkpoint()
+        found += await checkOne(s.id, s.url)
       } catch (e) {
         engineLog('subs', `${s.url}: ${(e as Error).message}`)
       }
     }
-    subsChanged()
+    if (!startupTasks.isClosed) subsChanged()
     return found
   }
-  ipcMain.handle('subs:check', (_e, ids?: string[]) => checkSubs(ids))
+  ipcMain.handle('subs:check', (_e, ids?: string[]) => startupTasks.runInteractive(() => checkSubs(ids)))
   ipcMain.handle('subs:downloadNew', (_e, id: string) => {
     const s = db.listSubs().find((x) => x.id === id)
     if (!s || !s.newUrls.length) return 0
@@ -272,11 +291,12 @@ export function registerIpc(queue: QueueManager, db: TuberDb) {
   // On launch (a moment after the window is up) and every six hours while running: quiet unless something is new.
   const launchCheck = async () => {
     if (!db.listSubs().length) return
-    const n = await checkSubs()
+    const n = await checkSubs(undefined, true)
     if (n) send('toast', { kind: 'info', message: n === 1 ? tm('toast.subsNewOne') : tm('toast.subsNewMany', { n }) })
   }
-  setTimeout(() => void launchCheck(), 20_000)
-  setInterval(() => void launchCheck(), 6 * 60 * 60 * 1000)
+  startupTasks.schedule(launchCheck, 2, 20_000, 'subscriptions')
+  const subscriptionTimer = setInterval(() => startupTasks.schedule(launchCheck, 2, 0, 'subscriptions'), 6 * 60 * 60 * 1000)
+  app.once('before-quit', () => clearInterval(subscriptionTimer))
 
   // ---- later ----
   ipcMain.handle('later:list', () => db.listLater())
@@ -295,8 +315,10 @@ export function registerIpc(queue: QueueManager, db: TuberDb) {
     // Fill in titles in the background so the list is readable
     void (async () => {
       for (const e of fresh) {
+        if (startupTasks.isClosed) break
         try {
-          const m = await fetchMetadata(e.url, getSettings())
+          const m = await fetchMetadata(e.url, getSettings(), { signal: startupTasks.signal })
+          if (startupTasks.isClosed) break
           db.updateLater(e.id, { title: m.title, thumbnail: m.thumbnail, duration: m.duration })
           laterChanged()
         } catch {
@@ -388,13 +410,18 @@ export function registerIpc(queue: QueueManager, db: TuberDb) {
   })
 
   // ---- tools ----
-  ipcMain.handle('tools:status', () => checkAllTools())
-  ipcMain.handle('tools:encoders', async () => ({ h264: (await bestEncoder('h264'))?.label ?? null, h265: (await bestEncoder('h265'))?.label ?? null }))
-  ipcMain.handle('tools:updateEngine', async () => {
+  ipcMain.handle('tools:status', () => inspectAllTools())
+  ipcMain.handle('tools:verify', () => startupTasks.runInteractive(() => checkAllTools(true)))
+  ipcMain.handle('tools:encoders', (_e, codec?: 'h264' | 'h265') => startupTasks.runInteractive(async () => {
+    if (codec !== undefined && codec !== 'h264' && codec !== 'h265') throw new Error('invalid codec')
+    return { h264: codec === 'h265' ? null : (await bestEncoder('h264'))?.label ?? null,
+      h265: codec === 'h264' ? null : (await bestEncoder('h265'))?.label ?? null }
+  }))
+  ipcMain.handle('tools:updateEngine', () => startupTasks.runInteractive(async () => {
     const r = await updateEngine()
     if (r.updated) send('engine:updated', { to: r.version })
     return r
-  })
+  }))
 
   // ---- shell ----
   ipcMain.handle('shell:reveal', (_e, path: string) => shell.showItemInFolder(path))
@@ -408,7 +435,7 @@ export function registerIpc(queue: QueueManager, db: TuberDb) {
     return { duration: info.duration, vcodec: info.vcodec, acodec: info.acodec }
   })
   let trimAbort: AbortController | null = null
-  ipcMain.handle('trim:export', async (_e, job: { src: string; start: number; end: number; kind: 'mp4' | 'm4a' | 'm4r'; precise: boolean }) => {
+  ipcMain.handle('trim:export', (_e, job: { src: string; start: number; end: number; kind: 'mp4' | 'm4a' | 'm4r'; precise: boolean }) => startupTasks.runInteractive(async () => {
     trimAbort?.abort()
     const ac = (trimAbort = new AbortController())
     try {
@@ -416,9 +443,9 @@ export function registerIpc(queue: QueueManager, db: TuberDb) {
     } finally {
       if (trimAbort === ac) trimAbort = null
     }
-  })
+  }))
   ipcMain.handle('trim:cancel', () => trimAbort?.abort())
-  ipcMain.handle('trim:split', async (_e, job: { src: string; marks: { start: number; title: string }[]; mode: 'clips' | 'chapters' }) => {
+  ipcMain.handle('trim:split', (_e, job: { src: string; marks: { start: number; title: string }[]; mode: 'clips' | 'chapters' }) => startupTasks.runInteractive(async () => {
     trimAbort?.abort()
     const ac = (trimAbort = new AbortController())
     const opts = { signal: ac.signal, onProgress: (percent: number) => send('trim:progress', { percent }), onLog: (l: string) => engineLog('split', l) }
@@ -431,7 +458,7 @@ export function registerIpc(queue: QueueManager, db: TuberDb) {
     } finally {
       if (trimAbort === ac) trimAbort = null
     }
-  })
+  }))
   ipcMain.handle('files:rename', (_e, pairs: { rowId: string; from: string; to: string }[]) => {
     const changed: string[] = []
     for (const p of pairs) {
