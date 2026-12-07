@@ -8,7 +8,7 @@ import { tm } from '../i18n'
 import { engineLog } from './log'
 import { cachedVersion, sameFile, type CachedTool, type ToolFingerprint } from './toolCache'
 import { fingerprint, runtimeDependencyStamp } from './toolIdentity'
-import { observedSuccess, forgetSuccess, observeToolSuccess } from './toolRuntime'
+import { observedSuccess, forgetSuccess, observeToolSuccess, notifyToolChange } from './toolRuntime'
 import { bundledVersion, confirmedBundledVersion } from './bundledManifest'
 import { ProbeQueue } from './probeQueue'
 import { startupTasks } from './startupTasks'
@@ -46,12 +46,14 @@ function readVersion(name: CheckedTool, identity: ToolFingerprint): string | nul
 function remember(name: CheckedTool, entry: CachedTool): void {
   remembered.set(name, entry)
   failures.delete(name)
+  notifyToolChange()
   try { cache().set(name, entry) } catch (e) { engineLog('tools', `cache write failed: ${(e as Error).message}`) }
 }
 function fail(name: CheckedTool, identity: ToolFingerprint, error: string): void {
   remembered.set(name, null)
   failures.set(name, { identity, error })
   forgetSuccess(identity.path)
+  notifyToolChange()
   try { cache().delete(name) } catch (e) { engineLog('tools', `cache delete failed: ${(e as Error).message}`) }
 }
 export function rememberInstalledVersion(name: CheckedTool, validated: ToolFingerprint | null, version: string): void {

@@ -47,6 +47,7 @@ export const useSettingsStore = defineStore('settings', () => {
   let toolsRequest = 0
   const toolsVerifying = ref(false)
   async function refreshTools(verify = false): Promise<void> {
+    if (verify && toolsVerifying.value) return
     const request = ++toolsRequest
     if (verify) toolsVerifying.value = true
     try {
@@ -97,6 +98,7 @@ export const useSettingsStore = defineStore('settings', () => {
   function bind(): () => void {
     const offs = [
       listen('tools:status', (next) => {
+        ++toolsRequest // invalidate an older pending IPC snapshot
         tools.value = next
       }),
       // Any change made through the bridge (this window, another window, a script) lands in the store.

@@ -6,6 +6,7 @@ import { mkdir } from 'node:fs/promises'
 import { parseDeepLink } from '../shared/urls'
 import { TuberDb } from './db/database'
 import { inspectAllTools } from './engine/tools'
+import { onToolChange } from './engine/toolRuntime'
 import { startupTasks } from './engine/startupTasks'
 import { retiredAtLaunch, pruneRetired } from './engine/engineGeneration'
 import { userBinDir } from './engine/paths'
@@ -30,6 +31,7 @@ let queue: QueueManager | null = null
 const pendingLinks: { url: string; later: boolean }[] = []
 let rendererReady = false
 let rendererFallback: ReturnType<typeof setTimeout> | undefined
+let toolsStatusTimer: ReturnType<typeof setTimeout> | undefined
 let initialized = false
 
 // ---- single instance + deep links (tuberx:// and tuberxlater://) ----
@@ -223,6 +225,13 @@ function loadInterface(w: BrowserWindow) {
 app.whenReady().then(async () => {
   engineLog('app', `ready (${sinceLaunch()})`)
   startupTasks.setErrorReporter(error => engineLog('app', `background task failed: ${String(error)}`))
+  onToolChange(() => {
+    if (!rendererReady || startupTasks.isClosed || toolsStatusTimer) return
+    toolsStatusTimer = setTimeout(() => {
+      toolsStatusTimer = undefined
+      if (rendererReady && !startupTasks.isClosed) send('tools:status', inspectAllTools())
+    }, 100)
+  })
   ipcMain.handle('app:rendererReady', (event, painted = false) => {
     if (!win || event.sender !== win.webContents || event.senderFrame !== win.webContents.mainFrame || startupTasks.isClosed) return
     if (!rendererReady) {
@@ -318,6 +327,7 @@ app.whenReady().then(async () => {
 })
 
 app.on('before-quit', () => {
+  if (toolsStatusTimer) clearTimeout(toolsStatusTimer)
   startupTasks.close()
   queue?.shutdown()
 })

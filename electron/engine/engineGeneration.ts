@@ -31,7 +31,6 @@ export function generationCandidates(dir: string, exe: string): string[] {
  * On pointer failure the old pointer remains unchanged; the unactivated generation is removed best-effort.
  */
 export async function activateGeneration<T>(dir: string, staging: string, exe: string, validate: (path: string) => Promise<T>, replacePointer: typeof renameSync = renameSync): Promise<{ path: string; result: T }> {
-  const old = readActive(dir)
   const id = randomUUID()
   const root = join(dir, ROOT)
   const target = join(root, id)
@@ -41,6 +40,7 @@ export async function activateGeneration<T>(dir: string, staging: string, exe: s
     const path = join(target, exe)
     if (!existsSync(path)) throw new Error('staged engine missing before validation')
     const result = await validate(path)
+    const old = readActive(dir) // recovery may have changed the pointer while validation ran
     const previousId = [old?.active, old?.previous].find(candidate => valid(candidate) && existsSync(join(root, candidate, exe)))
     const next: Active = { schema: 1, active: id, previous: previousId }
     publish(dir, next, replacePointer)

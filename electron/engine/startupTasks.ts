@@ -7,12 +7,33 @@ export class StartupTasks {
   private controller = new AbortController()
   get signal(): AbortSignal { return this.controller.signal }
   private running = false
+  private interactive = 0
   private canStart: () => boolean = () => true
   private retryTimer: ReturnType<typeof setTimeout> | undefined
-  private pending: { priority: number; task: () => Promise<unknown> | unknown; key?: string }[] = []
+  private pending: { priority: number; queuedAt: number; task: () => Promise<unknown> | unknown; key?: string }[] = []
   private keys = new Set<string>()
   private timers = new Set<ReturnType<typeof setTimeout>>()
-  constructor(private report: (error: unknown) => void = () => {}) {}
+  constructor(private report: (error: unknown) => void = () => {}, private clock = () => performance.now()) {}
+  private idle(): boolean { return this.interactive === 0 && this.canStart() }
+  async runInteractive<T>(task: () => Promise<T>): Promise<T> {
+    this.signal.throwIfAborted()
+    this.interactive++
+    try { return await task() }
+    finally { this.interactive--; this.pump() }
+  }
+  /** Cooperatively yield at safe boundaries; never abort a filesystem commit to preempt it. */
+  async checkpoint(): Promise<void> {
+    while (!this.idle()) {
+      this.signal.throwIfAborted()
+      await new Promise<void>(resolve => setTimeout(resolve, 250))
+    }
+    this.signal.throwIfAborted()
+  }
+  private order(): void {
+    const now = this.clock()
+    const rank = (x: typeof this.pending[number]) => Math.max(0, x.priority - Math.floor((now - x.queuedAt) / 30000))
+    this.pending.sort((a,b) => rank(a) - rank(b) || a.queuedAt - b.queuedAt)
+  }
   setCanStart(canStart: () => boolean): void { this.canStart = canStart; this.pump() }
   setErrorReporter(report: (error: unknown) => void): void { this.report = report }
   get isClosed(): boolean { return this.closed }
@@ -32,23 +53,23 @@ export class StartupTasks {
       })
       return
     }
-    this.pending.push({ priority, task, key })
+    this.pending.push({ priority, queuedAt: this.clock(), task, key })
     this.pump()
   }
   private pump(): void {
     if (!this.opened || this.closed || this.running || !this.pending.length) return
-    if (!this.canStart()) {
+    if (!this.idle()) {
       if (!this.retryTimer) this.retryTimer = setTimeout(() => { this.retryTimer = undefined; this.pump() }, 250)
       return
     }
     if (this.retryTimer) { clearTimeout(this.retryTimer); this.retryTimer = undefined }
-    this.pending.sort((a, b) => a.priority - b.priority)
+    this.order()
     this.running = true
     let next: (typeof this.pending)[number] | undefined
     void Promise.resolve().then(() => {
-      if (this.closed || !this.canStart()) return
+      if (this.closed || !this.idle()) return
       // A user operation may start, or a higher priority task arrive, before this microtask.
-      this.pending.sort((a, b) => a.priority - b.priority)
+      this.order()
       next = this.pending.shift()
       return next?.task()
     }).catch(e => {

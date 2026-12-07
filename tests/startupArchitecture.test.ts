@@ -355,3 +355,44 @@ test('nested dependency changes are detected without relying on the top-level di
     assert.notEqual(await runtimeDependencyStamp(exe),before)
   } finally {cleanup()}
 })
+
+test('interactive IPC work holds pending automatic tasks without queueing the user', async () => {
+  const q = new StartupTasks()
+  const gate = deferred()
+  let started = false
+  const user = q.runInteractive(()=>gate.promise)
+  q.schedule(()=>{started=true})
+  q.open()
+  await tick()
+  assert.equal(started,false)
+  gate.release()
+  await user
+  await tick()
+  assert.equal(started,true)
+  q.close()
+})
+test('aged maintenance is not overtaken forever by newly arriving high-priority work', async () => {
+  let now=0
+  const q=new StartupTasks(()=>{},()=>now)
+  const events:string[]=[]
+  q.schedule(()=>events.push('maintenance'),3)
+  now=100000
+  q.schedule(()=>events.push('new'),0)
+  q.open()
+  await tick()
+  assert.deepEqual(events,['maintenance','new'])
+  q.close()
+})
+test('mac manifest can be sealed from changed signed bytes and detects later mutations', () => {
+  const {dir,cleanup}=sandbox()
+  try {
+    const {sealMacManifest,verifySealedMacManifest}=require('../scripts/tool-manifest.cjs')
+    const file=join(dir,'ffmpeg')
+    writeFileSync(file,'signed bytes')
+    const tools=sealMacManifest(dir,()=>({status:0,stdout:'ffmpeg version 8.0'}))
+    assert.equal(tools.ffmpeg.version,'8.0')
+    verifySealedMacManifest(dir)
+    writeFileSync(file,'different bytes')
+    assert.throws(()=>verifySealedMacManifest(dir))
+  } finally {cleanup()}
+})

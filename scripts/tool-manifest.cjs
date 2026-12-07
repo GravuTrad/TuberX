@@ -1,7 +1,7 @@
 /** Build-time version metadata. Native builds probe the actual bytes; cross builds may supply a
  * native-generated sidecar for identical bytes. Never guess a version from a release URL. */
 const { createHash } = require('node:crypto')
-const { createReadStream, existsSync, readFileSync, statSync, writeFileSync } = require('node:fs')
+const { createReadStream, existsSync, readFileSync, statSync, writeFileSync, openSync, readSync, closeSync } = require('node:fs')
 const { spawnSync } = require('node:child_process')
 const { join, resolve } = require('node:path')
 const NAMES = ['yt-dlp', 'ffmpeg', 'aria2c', 'deno']
@@ -64,3 +64,40 @@ if (require.main === module) {
   if (!root || !platform) { console.error('Usage: node scripts/tool-manifest.cjs <bin-directory> <win32|darwin>'); process.exitCode = 1 }
   else generate(resolve(root), platform).catch(e => { console.error(e); process.exitCode = 1 })
 }
+
+/** osx-sign 1.3.3 calls the outer-bundle options hook after signing nested tools and before
+ * sealing the outer bundle. At that synchronous boundary, measure the final signed bytes.
+ */
+function sha256Sync(file) {
+  const fd = openSync(file, 'r')
+  const h = createHash('sha256')
+  const buf = Buffer.allocUnsafe(1024 * 1024)
+  try {
+    let count
+    while ((count = readSync(fd, buf, 0, buf.length, null)) > 0) h.update(buf.subarray(0,count))
+    return h.digest('hex')
+  } finally { closeSync(fd) }
+}
+function sealMacManifest(root, probe = spawnSync) {
+  const tools = {}
+  for (const name of NAMES) {
+    const file = name === 'yt-dlp' ? 'yt-dlp/yt-dlp' : name
+    const path = join(root,file)
+    if (!existsSync(path) || !statSync(path).isFile()) continue
+    const p = probe(path,[name === 'ffmpeg' ? '-version' : '--version'],{encoding:'utf8',timeout:90000})
+    const v = p.status === 0 && version(name,p.stdout || p.stderr || '')
+    if (!v) throw Error('signed tool failed version validation: ' + name)
+    tools[name] = {file,version:v,size:statSync(path).size,sha256:sha256Sync(path)}
+  }
+  writeFileSync(join(root,'tool-manifest.json'),JSON.stringify({schema:1,platform:'darwin',arch:'arm64',tools},null,2)+'\n')
+  return tools
+}
+function verifySealedMacManifest(root) {
+  const m = JSON.parse(readFileSync(join(root,'tool-manifest.json'),'utf8'))
+  for (const entry of Object.values(m.tools)) {
+    const file = join(root,entry.file)
+    if (statSync(file).size !== entry.size || sha256Sync(file) !== entry.sha256) throw Error('signed manifest bytes changed: '+entry.file)
+  }
+}
+module.exports.sealMacManifest = sealMacManifest
+module.exports.verifySealedMacManifest = verifySealedMacManifest

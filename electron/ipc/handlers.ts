@@ -223,7 +223,7 @@ export function registerIpc(queue: QueueManager, db: TuberDb) {
     return { media, entries }
   }
   ipcMain.handle('subs:list', () => db.listSubs())
-  ipcMain.handle('subs:add', async (_e, url: string) => {
+  ipcMain.handle('subs:add', (_e, url: string) => startupTasks.runInteractive(async () => {
     const { media, entries } = await fetchEntries(url)
     startupTasks.signal.throwIfAborted()
     if (!media.isPlaylist) throw new Error(tm('subs.notPlaylist'))
@@ -234,18 +234,19 @@ export function registerIpc(queue: QueueManager, db: TuberDb) {
     const added = db.addSub(sub, urlKey(url), entries) // everything present now counts as seen
     subsChanged()
     return { added, title: sub.title }
-  })
+  }))
   ipcMain.handle('subs:remove', (_e, ids: string[]) => {
     db.removeSubs(ids)
     subsChanged()
   })
-  const checkSubs = async (ids?: string[]): Promise<number> => {
+  const checkSubs = async (ids?: string[], background = false): Promise<number> => {
     if (startupTasks.isClosed) return 0
     const subs = db.listSubs().filter((s) => !ids || ids.includes(s.id))
     let found = 0
     for (const s of subs) {
       if (startupTasks.isClosed) break
       try {
+        if (background) await startupTasks.checkpoint()
         const { media, entries } = await fetchEntries(s.url)
         if (startupTasks.isClosed) break
         const known = new Set(db.subKnown(s.id))
@@ -259,7 +260,7 @@ export function registerIpc(queue: QueueManager, db: TuberDb) {
     if (!startupTasks.isClosed) subsChanged()
     return found
   }
-  ipcMain.handle('subs:check', (_e, ids?: string[]) => checkSubs(ids))
+  ipcMain.handle('subs:check', (_e, ids?: string[]) => startupTasks.runInteractive(() => checkSubs(ids)))
   ipcMain.handle('subs:downloadNew', (_e, id: string) => {
     const s = db.listSubs().find((x) => x.id === id)
     if (!s || !s.newUrls.length) return 0
@@ -277,7 +278,7 @@ export function registerIpc(queue: QueueManager, db: TuberDb) {
   // On launch (a moment after the window is up) and every six hours while running: quiet unless something is new.
   const launchCheck = async () => {
     if (!db.listSubs().length) return
-    const n = await checkSubs()
+    const n = await checkSubs(undefined, true)
     if (n) send('toast', { kind: 'info', message: n === 1 ? tm('toast.subsNewOne') : tm('toast.subsNewMany', { n }) })
   }
   startupTasks.schedule(launchCheck, 2, 20_000, 'subscriptions')
@@ -397,17 +398,17 @@ export function registerIpc(queue: QueueManager, db: TuberDb) {
 
   // ---- tools ----
   ipcMain.handle('tools:status', () => inspectAllTools())
-  ipcMain.handle('tools:verify', () => checkAllTools(true))
-  ipcMain.handle('tools:encoders', async (_e, codec?: 'h264' | 'h265') => {
+  ipcMain.handle('tools:verify', () => startupTasks.runInteractive(() => checkAllTools(true)))
+  ipcMain.handle('tools:encoders', (_e, codec?: 'h264' | 'h265') => startupTasks.runInteractive(async () => {
     if (codec !== undefined && codec !== 'h264' && codec !== 'h265') throw new Error('invalid codec')
     return { h264: codec === 'h265' ? null : (await bestEncoder('h264'))?.label ?? null,
       h265: codec === 'h264' ? null : (await bestEncoder('h265'))?.label ?? null }
-  })
-  ipcMain.handle('tools:updateEngine', async () => {
+  }))
+  ipcMain.handle('tools:updateEngine', () => startupTasks.runInteractive(async () => {
     const r = await updateEngine()
     if (r.updated) send('engine:updated', { to: r.version })
     return r
-  })
+  }))
 
   // ---- shell ----
   ipcMain.handle('shell:reveal', (_e, path: string) => shell.showItemInFolder(path))
@@ -421,7 +422,7 @@ export function registerIpc(queue: QueueManager, db: TuberDb) {
     return { duration: info.duration, vcodec: info.vcodec, acodec: info.acodec }
   })
   let trimAbort: AbortController | null = null
-  ipcMain.handle('trim:export', async (_e, job: { src: string; start: number; end: number; kind: 'mp4' | 'm4a' | 'm4r'; precise: boolean }) => {
+  ipcMain.handle('trim:export', (_e, job: { src: string; start: number; end: number; kind: 'mp4' | 'm4a' | 'm4r'; precise: boolean }) => startupTasks.runInteractive(async () => {
     trimAbort?.abort()
     const ac = (trimAbort = new AbortController())
     try {
@@ -429,9 +430,9 @@ export function registerIpc(queue: QueueManager, db: TuberDb) {
     } finally {
       if (trimAbort === ac) trimAbort = null
     }
-  })
+  }))
   ipcMain.handle('trim:cancel', () => trimAbort?.abort())
-  ipcMain.handle('trim:split', async (_e, job: { src: string; marks: { start: number; title: string }[]; mode: 'clips' | 'chapters' }) => {
+  ipcMain.handle('trim:split', (_e, job: { src: string; marks: { start: number; title: string }[]; mode: 'clips' | 'chapters' }) => startupTasks.runInteractive(async () => {
     trimAbort?.abort()
     const ac = (trimAbort = new AbortController())
     const opts = { signal: ac.signal, onProgress: (percent: number) => send('trim:progress', { percent }), onLog: (l: string) => engineLog('split', l) }
@@ -444,7 +445,7 @@ export function registerIpc(queue: QueueManager, db: TuberDb) {
     } finally {
       if (trimAbort === ac) trimAbort = null
     }
-  })
+  }))
   ipcMain.handle('files:rename', (_e, pairs: { rowId: string; from: string; to: string }[]) => {
     const changed: string[] = []
     for (const p of pairs) {
