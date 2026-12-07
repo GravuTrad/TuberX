@@ -1,5 +1,5 @@
 import './userData' // must stay the first import: fixes the data folder before any store is constructed
-import { app, BrowserWindow, dialog, Menu, Notification, screen, shell } from 'electron'
+import { app, BrowserWindow, dialog, ipcMain, Menu, Notification, screen, shell } from 'electron'
 import Store from 'electron-store'
 import { join } from 'node:path'
 import { existsSync, mkdirSync } from 'node:fs'
@@ -25,6 +25,7 @@ let win: BrowserWindow | null = null
 let db: TuberDb | null = null
 let queue: QueueManager | null = null
 const pendingLinks: { url: string; later: boolean }[] = []
+let restoreFallback: ReturnType<typeof setTimeout> | undefined
 
 // ---- single instance + deep links (tuberx:// and tuberxlater://) ----
 if (!app.requestSingleInstanceLock()) {
@@ -238,6 +239,16 @@ app.whenReady().then(async () => {
     else if (action === 'sleep' || action === 'shutdown') schedulePowerAction(action)
   })
   registerIpc(queue, db)
+  // A mounted renderer can signal readiness even when minimized and animation frames are throttled.
+  ipcMain.handle('app:rendererReady', (event, painted = false) => {
+    if (!win || event.sender !== win.webContents || event.senderFrame !== win.webContents.mainFrame) return
+    if (painted === true) {
+      if (restoreFallback) clearTimeout(restoreFallback)
+      queue?.resumeUnfinishedMetadata()
+    } else if (!restoreFallback) {
+      restoreFallback = setTimeout(() => queue?.resumeUnfinishedMetadata(), 10_000)
+    }
+  })
   createWindow()
   setUpdateBusyCheck(() => queue?.busy ?? false)
   cleanupPortableUpdate()
@@ -273,11 +284,12 @@ app.whenReady().then(async () => {
   }
 })
 
-app.on('window-all-closed', () => {
-  queue?.cancelAll()
-  db?.close()
-  app.quit()
+app.on('before-quit', () => {
+  if (restoreFallback) clearTimeout(restoreFallback)
+  queue?.shutdown()
 })
+app.on('window-all-closed', () => app.quit())
+app.on('will-quit', () => { db?.close(); db = null })
 app.on('activate', () => {
   if (BrowserWindow.getAllWindows().length === 0) createWindow()
 })

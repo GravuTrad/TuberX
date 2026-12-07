@@ -224,6 +224,10 @@ onMounted(() => {
   })
   void settings.refreshTools()
   void queue.refresh()
+  void window.tuberx.app.rendererReady(false).catch(() => {})
+  requestAnimationFrame(() => requestAnimationFrame(() => {
+    void window.tuberx.app.rendererReady(true).catch(() => {})
+  }))
 })
 
 onBeforeUnmount(() => {

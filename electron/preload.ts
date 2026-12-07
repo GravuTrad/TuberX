@@ -52,6 +52,7 @@ const api: TuberXApi = {
     encoders: () => invoke('tools:encoders'),
   },
   app: {
+    rendererReady: (painted) => invoke('app:rendererReady', painted ?? false),
     info: () => invoke('app:info'),
   },
   update: {
