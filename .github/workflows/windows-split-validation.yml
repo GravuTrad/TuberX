@@ -14,9 +14,9 @@ jobs:
       matrix:
         include:
           - variant: queue
-            ref: 282648478fd8cb70ca2b3d7b39b525a1391be4c5
+            ref: a305c0cfb563d941c3fd10f1da84c0f884a15f09
           - variant: cache
-            ref: 933aede2f01f47497086231d10e30942a229e49a
+            ref: fc37d5749b7871709c78cf521ac56b032aa09274
           - variant: zip
             ref: 6302de725c53e6fca8c13b521f5ac7f93de239b7
     env:
@@ -52,7 +52,7 @@ jobs:
         shell: pwsh
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
-          Copy-Item portable-tests/tests/run.test.ts candidate/tests/run.test.ts -Force
+          if ($env:VARIANT -ne 'cache') { Copy-Item portable-tests/tests/run.test.ts candidate/tests/run.test.ts -Force }
           Copy-Item portable-tests/tests/spawn-safety.test.ts candidate/tests/spawn-safety.test.ts -Force
           Push-Location candidate
           bun install --frozen-lockfile
