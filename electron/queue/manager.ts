@@ -333,7 +333,7 @@ export class QueueManager extends EventEmitter {
   cancel(id: string) {
     const row = this.rows.find((r) => r.id === id)
     if (!row) return
-    if (this.restoredPending.delete(id) || row.status === 'fetching') {
+    if (this.restoredPending.delete(id) || row.status === 'fetching' || (row.status === 'cancelled' && !row.media)) {
       // Metadata cancellation must not leave a phantom fetching row or cancel a later retry.
       this.autoStart.delete(id)
       this.clearBotRetry(id)
