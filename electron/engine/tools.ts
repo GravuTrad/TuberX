@@ -1,5 +1,5 @@
 import type { ToolStatus } from '../../shared/types'
-import { potDir, resolveTool, TOOL_NAMES, type ToolName } from './paths'
+import { potDir, resolveTool, userBinDir, TOOL_NAMES, type ToolName } from './paths'
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import Store from 'electron-store'
@@ -7,11 +7,12 @@ import { run } from './run'
 import { tm } from '../i18n'
 import { engineLog } from './log'
 import { cachedVersion, sameFile, type CachedTool, type ToolFingerprint } from './toolCache'
-import { fingerprint } from './toolIdentity'
+import { fingerprint, runtimeDependencyStamp } from './toolIdentity'
 import { observedSuccess, forgetSuccess, observeToolSuccess } from './toolRuntime'
 import { bundledVersion, confirmedBundledVersion } from './bundledManifest'
 import { ProbeQueue } from './probeQueue'
 import { startupTasks } from './startupTasks'
+import { recoverPreviousGeneration } from './engineGeneration'
 
 type CheckedTool = Exclude<ToolName, 'pot-helper'>
 const VERSION_ARGS: Record<CheckedTool, string[]> = {
@@ -116,20 +117,43 @@ export async function checkTool(name: CheckedTool, fresh = false): Promise<ToolS
       const started = performance.now()
       let version: string | undefined
       let error: string | undefined
+      let failedExecution = false
       try {
+        const beforeRuntime = name === 'yt-dlp' ? await runtimeDependencyStamp(now.path, startupTasks.signal) : undefined
+        if (!unchanged(name, now)) return null
         const proc = run(now.path, VERSION_ARGS[name], { timeoutMs: name === 'yt-dlp' ? 90000 : 15000, signal: startupTasks.signal })
         const spawnMs = performance.now() - started
         if (spawnMs > 250) engineLog('tools', `${name} spawn returned in ${Math.round(spawnMs)} ms`)
         const res = await proc.done
         version = parseVersion(name, res.stdout || res.stderr)
-        if (res.code !== 0) error = tm('error.exitCode', { code: res.code ?? '?' })
-        else if (!version) { error = tm('error.generic'); engineLog('tools', `${name}: unrecognized version output`) }
+        if (res.code !== 0) { error = tm('error.exitCode', { code: res.code ?? '?' }); failedExecution = res.code !== null && !res.orphaned && !res.stalled }
+        else if (!version) { error = tm('error.generic'); failedExecution = true; engineLog('tools', `${name}: unrecognized version output`) }
+        const afterRuntime = name === 'yt-dlp' ? await runtimeDependencyStamp(now.path, startupTasks.signal) : undefined
+        if (beforeRuntime !== afterRuntime) return null
       } catch (e) { error = (e as Error).message }
       engineLog('tools', `${name} ${error ? `check failed: ${error}` : version} in ${Math.round(performance.now() - started)} ms`)
       if (startupTasks.isClosed || !unchanged(name, now)) return null
       if (error || !version) {
         const message = error || tm('error.exitCode', { code: '?' })
         fail(name, now, message)
+        if (name === 'yt-dlp' && failedExecution && !startupTasks.isClosed) {
+          try {
+            const recovered = await recoverPreviousGeneration(userBinDir(), process.platform === 'win32' ? 'yt-dlp.exe' : 'yt-dlp', now.path, async path => {
+              const before = fingerprint(path)
+              const probe = await run(path, VERSION_ARGS[name], { timeoutMs: 90000, signal: startupTasks.signal }).done
+              startupTasks.signal.throwIfAborted()
+              const version = parseVersion(name, probe.stdout || probe.stderr)
+              const after = fingerprint(path)
+              if (probe.code !== 0 || !version || !before || !after || !sameFile(before, after)) throw Error('previous engine failed validation')
+              return { version, identity: after }
+            })
+            if (recovered) {
+              rememberInstalledVersion(name, recovered.result.identity, recovered.result.version)
+              engineLog('engine', 'recovered previous yt-dlp ' + recovered.result.version + ' after failed version probe')
+              return null
+            }
+          } catch (e) { engineLog('engine', 'previous engine recovery failed: ' + String(e)) }
+        }
         return { name, path: now.path, ok: false, error: message } as ToolStatus
       }
       observeToolSuccess(now)

@@ -6,8 +6,8 @@ import { join } from 'node:path'
 import { createHash } from 'node:crypto'
 import { ProbeQueue } from '../electron/engine/probeQueue'
 import { StartupTasks } from '../electron/engine/startupTasks'
-import { activateGeneration, generationCandidates } from '../electron/engine/engineGeneration'
-import { fingerprint } from '../electron/engine/toolIdentity'
+import { activateGeneration, generationCandidates, recoverPreviousGeneration, retiredAtLaunch, pruneRetired } from '../electron/engine/engineGeneration'
+import { fingerprint, runtimeDependencyStamp } from '../electron/engine/toolIdentity'
 import { cachedVersion, sameFile } from '../electron/engine/toolCache'
 import { observeToolStart, observeToolSuccess, observedSuccess, forgetSuccess } from '../electron/engine/toolRuntime'
 
@@ -304,3 +304,54 @@ test('native engine replacement leaves a live old executable usable during activ
     cleanup()
   }
 }, 30000)
+
+test('validated rollback changes pointer only once and keeps the failed generation on disk', async () => {
+  const { dir, cleanup } = sandbox()
+  try {
+    const stage = join(dir, 'stage')
+    mkdirSync(stage); writeFileSync(join(stage,'yt-dlp'),'old')
+    const old = await activateGeneration(dir,stage,'yt-dlp',async ()=>'old')
+    mkdirSync(stage); writeFileSync(join(stage,'yt-dlp'),'new')
+    const next = await activateGeneration(dir,stage,'yt-dlp',async ()=>'new')
+    await assert.rejects(recoverPreviousGeneration(dir,'yt-dlp',next.path,async()=>{throw Error('broken fallback')}))
+    assert.equal(generationCandidates(dir,'yt-dlp')[0],next.path)
+    const recovered = await recoverPreviousGeneration(dir,'yt-dlp',next.path,async p=>readFileSync(p,'utf8'))
+    assert.equal(recovered?.result,'old')
+    assert.deepEqual(generationCandidates(dir,'yt-dlp'),[old.path])
+    assert.equal(readFileSync(next.path,'utf8'),'new')
+    assert.equal(await recoverPreviousGeneration(dir,'yt-dlp',old.path,async()=> 'never'),null)
+  } finally { cleanup() }
+})
+test('pruning preserves active, previous, recent and unrelated directories', async () => {
+  const { dir, cleanup } = sandbox()
+  try {
+    const stage = join(dir,'stage')
+    const paths: string[] = []
+    for (let i=0;i<3;i++) {
+      mkdirSync(stage); writeFileSync(join(stage,'yt-dlp'),String(i))
+      paths.push((await activateGeneration(dir,stage,'yt-dlp',async()=>i)).path)
+    }
+    mkdirSync(join(dir,'yt-dlp-versions','unrelated'))
+    assert.deepEqual(await retiredAtLaunch(dir),[])
+    const retired = await retiredAtLaunch(dir,Date.now()+1000,0)
+    assert.equal(retired.length,1)
+    assert.equal(await pruneRetired(dir,[...retired, ...generationCandidates(dir,'yt-dlp').map(p=>p.split(/[\\/]/).at(-2)!), 'unrelated']),1)
+    assert.equal(readFileSync(paths[1],'utf8'),'1')
+    assert.equal(readFileSync(paths[2],'utf8'),'2')
+    assert.throws(()=>readFileSync(paths[0]))
+    assert.ok(readdirSync(join(dir,'yt-dlp-versions')).includes('unrelated'))
+  } finally { cleanup() }
+})
+test('nested dependency changes are detected without relying on the top-level directory mtime', async () => {
+  const {dir,cleanup}=sandbox()
+  try {
+    const exe=join(dir,'yt-dlp')
+    writeFileSync(exe,'exe')
+    mkdirSync(join(dir,'_internal','nested'),{recursive:true})
+    const dep=join(dir,'_internal','nested','module')
+    writeFileSync(dep,'a')
+    const before=await runtimeDependencyStamp(exe)
+    writeFileSync(dep,'longer replacement')
+    assert.notEqual(await runtimeDependencyStamp(exe),before)
+  } finally {cleanup()}
+})

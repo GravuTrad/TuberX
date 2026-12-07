@@ -7,6 +7,8 @@ import { parseDeepLink } from '../shared/urls'
 import { TuberDb } from './db/database'
 import { inspectAllTools } from './engine/tools'
 import { startupTasks } from './engine/startupTasks'
+import { retiredAtLaunch, pruneRetired } from './engine/engineGeneration'
+import { userBinDir } from './engine/paths'
 import { removeLegacySingleFileEngine, updateEngine } from './engine/updater'
 import { registerIpc, send, schedulePowerAction } from './ipc/handlers'
 import { setPotReachable } from './engine/ytdlp'
@@ -280,6 +282,11 @@ app.whenReady().then(async () => {
   else createWindow()
   setUpdateBusyCheck(() => queue?.busy ?? false)
   startupTasks.setCanStart(() => !queue?.hasActiveOperations)
+  const retired = retiredAtLaunch(userBinDir())
+  startupTasks.schedule(async () => {
+    const removed = await pruneRetired(userBinDir(), await retired, startupTasks.signal)
+    if (removed) engineLog('engine', 'pruned ' + removed + ' retired engine generations')
+  }, 3)
   startupTasks.schedule(cleanupPortableUpdate, 2)
   scheduleUpdateChecks()
   handleArgv(process.argv)
