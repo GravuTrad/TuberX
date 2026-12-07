@@ -1,0 +1,113 @@
+name: Compare and scan exact V4 and V5 archives
+on:
+  push:
+    branches: [archive-security-validation]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  clamav:
+    if: github.repository == 'GravuTrad/TuberX'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Fetch and hash exact archives
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p evidence archives
+          for pair in '4 16024727679 13888dfb5390c582d6bd8c1de61393b179b7477dd77b51ae64bdc753ef4b435e' '5 16024841480 9d4e5061f41233b672b25056b0042fdd899307ecc28dc935ccceaa1b87216c46'; do
+            read -r v id sha <<< "$pair"
+            curl --fail --silent --show-error --location -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' "https://api.github.com/repos/GravuTrad/TuberX/actions/artifacts/$id/zip" -o "archives/v$v.zip"
+            echo "$sha  archives/v$v.zip" | sha256sum --check
+          done
+          python3 benchmarks/archive-security.py | tee evidence/comparison.txt
+      - name: Install ClamAV and update signatures
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends clamav clamav-freshclam
+          sudo systemctl stop clamav-freshclam || true
+          sudo freshclam
+          clamscan --version | tee evidence/clamav-version.txt
+      - name: Scan archives and all extracted files without executing them
+        run: |
+          set -u
+          status=0
+          for v in 4 5; do
+            for target in "archives/v$v.zip" "archives/v$v"; do
+              label="$(basename "$target")"
+              clamscan --recursive --infected --alert-exceeds-max=yes --max-filesize=512M --max-scansize=1536M --max-files=50000 --max-recursion=30 --log="evidence/clamav-$label.txt" "$target"
+              rc=$?
+              echo "SCAN_RESULT $label exit=$rc"
+              if [ "$rc" -ne 0 ]; then status=1; fi
+            done
+          done
+          exit "$status"
+      - uses: actions/upload-artifact@v7.0.2
+        if: always()
+        with:
+          name: clamav-security-evidence
+          path: evidence/
+          retention-days: 7
+  defender:
+    if: github.repository == 'GravuTrad/TuberX'
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - name: Inspect Defender availability
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force evidence | Out-Null
+          Get-MpComputerStatus | Select-Object AMServiceEnabled,AntivirusEnabled,RealTimeProtectionEnabled,AntivirusSignatureVersion,AntivirusSignatureLastUpdated | ConvertTo-Json | Tee-Object evidence/defender-status.json
+          if (!(Get-MpComputerStatus).AntivirusEnabled) { throw 'Defender antivirus is not enabled on this runner; no scan verdict can be claimed' }
+          Update-MpSignature
+          Get-MpComputerStatus | Select-Object AMServiceEnabled,AntivirusEnabled,AntivirusSignatureVersion,AntivirusSignatureLastUpdated | ConvertTo-Json | Tee-Object evidence/defender-updated.json
+      - name: Download exact archives and compare SHA256
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          New-Item -ItemType Directory -Force archives | Out-Null
+          $items = @(
+            @{v=4;id=16024727679;hash='13888dfb5390c582d6bd8c1de61393b179b7477dd77b51ae64bdc753ef4b435e'},
+            @{v=5;id=16024841480;hash='9d4e5061f41233b672b25056b0042fdd899307ecc28dc935ccceaa1b87216c46'}
+          )
+          foreach ($item in $items) {
+            $out = "archives/v$($item.v).zip"
+            curl.exe --fail --silent --show-error --location -H "Authorization: Bearer $env:GH_TOKEN" -H 'Accept: application/vnd.github+json' "https://api.github.com/repos/GravuTrad/TuberX/actions/artifacts/$($item.id)/zip" -o $out
+            if ((Get-FileHash $out -Algorithm SHA256).Hash -ne $item.hash) { throw "Hash mismatch $out" }
+            Expand-Archive -LiteralPath $out -DestinationPath "archives/v$($item.v)"
+          }
+      - name: Scan archives and extracted files with Defender
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tool = Get-ChildItem "$env:ProgramData/Microsoft/Windows Defender/Platform" -Directory | Sort-Object Name -Descending | ForEach-Object { Join-Path $_.FullName 'MpCmdRun.exe' } | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (!$tool) { $tool = Join-Path $env:ProgramFiles 'Windows Defender/MpCmdRun.exe' }
+          if (!(Test-Path $tool)) { throw 'Defender CLI unavailable' }
+          $failed = $false
+          foreach ($v in 4,5) {
+            foreach ($target in "archives/v$v.zip","archives/v$v") {
+              $path = (Resolve-Path $target).Path
+              & $tool -Scan -ScanType 3 -File $path -DisableRemediation 2>&1 | Tee-Object "evidence/defender-$(Split-Path $target -Leaf).txt"
+              $rc = $LASTEXITCODE
+              Write-Host "SCAN_RESULT $target exit=$rc"
+              if ($rc -ne 0) { $failed = $true }
+            }
+          }
+          Get-MpThreatDetection | ConvertTo-Json -Depth 6 | Set-Content evidence/defender-detections.json
+          if ($failed) { throw 'One or more scans reported a detection or error; review logs' }
+      - uses: actions/upload-artifact@v7.0.2
+        if: always()
+        with:
+          name: defender-security-evidence
+          path: evidence/
+          retention-days: 7
