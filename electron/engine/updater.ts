@@ -108,7 +108,7 @@ async function runEngineUpdate(log: (m: string) => void): Promise<{ updated: boo
 
   // Verify the new build actually runs before swapping it in.
   const probe = await run(newExe, ['--version'], { timeoutMs: 90000 }).done
-  if (probe.code !== 0 || !probe.stdout.trim()) {
+  if (probe.code !== 0 || probe.timedOut || probe.stalled || probe.orphaned || !probe.stdout.trim()) {
     rmSync(staging, { recursive: true, force: true })
     throw new Error('downloaded yt-dlp failed to run')
   }

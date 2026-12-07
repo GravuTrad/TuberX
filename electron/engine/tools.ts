@@ -8,7 +8,7 @@ import { run } from './run'
 import { tm } from '../i18n'
 import { engineLog } from './log'
 import { cachedVersion, sameFile, type CachedTool, type ToolFingerprint } from './toolCache'
-import { ProbeQueue } from './probeQueue'
+import { ProbeQueue, stableProbeBatch } from './probeQueue'
 
 type CheckedTool = Exclude<ToolName, 'pot-helper'>
 
@@ -92,7 +92,7 @@ export async function checkTool(name: CheckedTool, fresh = false): Promise<ToolS
       try {
         const res = await run(path, VERSION_ARGS[name], { timeoutMs: name === 'yt-dlp' ? 90000 : 15000 }).done
         const version = parseVersion(name, res.stdout || res.stderr)
-        const ok = res.code === 0 && !!version
+        const ok = res.code === 0 && !!version && !res.timedOut && !res.stalled && !res.orphaned
         engineLog('tools', `${name} ${version ?? '?'} checked in ${Math.round(performance.now() - started)} ms`)
         const afterPath = resolveTool(name)
         const after = afterPath ? fingerprint(afterPath) : null
@@ -121,8 +121,10 @@ export async function checkTool(name: CheckedTool, fresh = false): Promise<ToolS
  * cannot start another probe concurrently. Cached successful checks are reused.
  */
 export async function checkAllTools(fresh = false): Promise<ToolStatus[]> {
-    const tools: ToolStatus[] = []
-    for (const name of TOOL_NAMES) tools.push(await checkTool(name, fresh))
+    const tools: ToolStatus[] = await stableProbeBatch(TOOL_NAMES, name => {
+      const path = resolveTool(name)
+      return JSON.stringify(path ? fingerprint(path) : null)
+    }, name => checkTool(name, fresh), name => ({ name, path: resolveTool(name) ?? '', ok: false, error: tm('error.generic') }))
     const pot = potDir()
     const ok = !!pot && existsSync(join(pot, 'plugins', 'bgutil-ytdlp-pot-provider.zip')) && existsSync(join(pot, 'server', 'node_modules', 'canvas'))
     tools.push({ name: 'pot-helper', path: pot ?? '', version: ok ? 'bgutil 1.3.2' : undefined, ok, error: ok ? undefined : tm('tool.notBundled') })
