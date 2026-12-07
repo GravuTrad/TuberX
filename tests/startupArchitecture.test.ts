@@ -8,7 +8,7 @@ import { ProbeQueue } from '../electron/engine/probeQueue'
 import { StartupTasks } from '../electron/engine/startupTasks'
 import { activateGeneration, generationCandidates, recoverPreviousGeneration, retiredAtLaunch, pruneRetired } from '../electron/engine/engineGeneration'
 import { fingerprint, runtimeDependencyStamp } from '../electron/engine/toolIdentity'
-import { cachedVersion, sameFile } from '../electron/engine/toolCache'
+import { cachedVersion, confirmedCachedVersion, sameFile } from '../electron/engine/toolCache'
 import { observeToolStart, observeToolSuccess, observedSuccess, forgetSuccess } from '../electron/engine/toolRuntime'
 
 const tick = () => new Promise<void>(resolve => setImmediate(resolve))
@@ -427,6 +427,15 @@ test('retired directory age alone does not bypass the retirement grace period', 
     assert.deepEqual(await retiredAtLaunch(dir,future),[])
     assert.equal((await retiredAtLaunch(dir,future)).length,1)
   } finally {cleanup()}
+})
+
+test('runtime audit may retain advisory version but cannot confirm it for updater', () => {
+  const identity = { path: '/test/yt-dlp', size: 100, mtimeMs: 42 }
+  const entry = { ...identity, version: '2026.01.01', source: 'metadata' as const }
+  assert.equal(cachedVersion(entry, identity), entry.version)
+  assert.equal(confirmedCachedVersion(entry, identity), null)
+  assert.equal(confirmedCachedVersion({...entry, source:'probe'}, identity), entry.version)
+  assert.equal(confirmedCachedVersion({...entry, source:'manifest'}, identity), entry.version)
 })
 
 test('shutdown cancellation is not reported as a failed background task', async () => {
