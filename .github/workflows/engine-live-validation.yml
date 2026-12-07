@@ -1,0 +1,40 @@
+name: Live engine update and rollback on Windows
+on:
+  push:
+    branches: [engine-live-validation]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  live:
+    if: github.repository == 'GravuTrad/TuberX'
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+      - name: Download exact previously validated V4 ZIP
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          gh run download 47737996099 --repo GravuTrad/TuberX --name TuberX-V4-Portable-ZIP-Windows-x64 --dir app
+      - name: Run real update, failure injection, restart and rollback
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          ./benchmarks/live-engine-update.ps1
+      - uses: actions/upload-artifact@v7.0.2
+        if: always()
+        with:
+          name: live-engine-evidence
+          path: validation/
+          if-no-files-found: warn
+          retention-days: 7
