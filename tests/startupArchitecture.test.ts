@@ -428,3 +428,31 @@ test('retired directory age alone does not bypass the retirement grace period', 
     assert.equal((await retiredAtLaunch(dir,future)).length,1)
   } finally {cleanup()}
 })
+
+test('shutdown cancellation is not reported as a failed background task', async () => {
+  const reported: unknown[]=[]
+  const q=new StartupTasks(e=>reported.push(e))
+  const started=deferred()
+  q.schedule(async()=>{
+    started.release()
+    await new Promise<void>((_resolve,reject)=>q.signal.addEventListener('abort',()=>reject(q.signal.reason),{once:true}))
+  })
+  q.open()
+  await started.promise
+  q.close()
+  await tick()
+  assert.deepEqual(reported,[])
+})
+test('unrelated failures during shutdown remain visible', async () => {
+  const reported: unknown[]=[]
+  const q=new StartupTasks(e=>reported.push(e))
+  const gate=deferred()
+  const err=new Error('unrelated failure')
+  q.schedule(async()=>{await gate.promise;throw err})
+  q.open()
+  await tick()
+  q.close()
+  gate.release()
+  await tick()
+  assert.deepEqual(reported,[err])
+})

@@ -73,6 +73,8 @@ export class StartupTasks {
       next = this.pending.shift()
       return next?.task()
     }).catch(e => {
+      // A shutdown abort is an expected cancellation, but unrelated failures still deserve a log.
+      if (this.closed && (e === this.signal.reason || (e instanceof Error && e.name === 'AbortError'))) return
       try { this.report(e) } catch { /* never poison scheduler */ }
     }).finally(() => {
       if (next?.key) this.keys.delete(next.key)

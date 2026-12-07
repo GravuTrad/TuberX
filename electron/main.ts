@@ -1,4 +1,5 @@
 import './userData' // must stay the first import: fixes the data folder before any store is constructed
+import { mainImportsStarted } from './startupTiming'
 import { app, BrowserWindow, dialog, ipcMain, Menu, Notification, screen, shell } from 'electron'
 import Store from 'electron-store'
 import { join } from 'node:path'
@@ -83,6 +84,7 @@ const windowStore = new Store<{ bounds?: { x: number; y: number; width: number; 
 // ---- startup resilience (issue #5: "click, no reaction" on Windows) ----
 engineLog('app', `launch ${app.getVersion()} electron ${process.versions.electron} ${process.platform}-${process.arch} packaged=${app.isPackaged}`)
 const launchedAt = performance.now()
+engineLog('app', `main module initialization ${Math.round(launchedAt - mainImportsStarted)} ms (from early JS marker; excludes native startup)`)
 const sinceLaunch = () => `+${((performance.now() - launchedAt) / 1000).toFixed(1)} s`
 // For the next slow-start report: a stalled main thread (the window cannot move or answer) shows up as a gap.
 {
@@ -173,6 +175,7 @@ function createWindow(load = initialized, initialMaximized?: boolean) {
     engineLog('app', `window shown: ${why} (${sinceLaunch()})`)
   }
   w.once('ready-to-show', () => engineLog('app', `ready-to-show (${sinceLaunch()})`))
+  w.webContents.on('dom-ready', () => engineLog('app', `renderer DOM ready (${sinceLaunch()})`))
   w.webContents.on('did-fail-load', (_e, code, desc, url, isMainFrame) => {
     if (!isMainFrame || code === -3) return // -3: aborted by a newer navigation
     engineLog('app', `page failed to load: ${code} ${desc} ${url}`)
@@ -218,6 +221,7 @@ function loadInterface(w: BrowserWindow) {
       startupTasks.open()
     } else engineLog('app', `renderer-ready timeout; automatic tasks still deferred (${sinceLaunch()})`)
   }, 10_000)
+  engineLog('app', `renderer navigation requested (${sinceLaunch()})`)
   if (isDev) void w.loadURL(process.env.VITE_DEV_SERVER_URL!)
   else void w.loadFile(join(__dirname, '../dist/index.html'))
 }
@@ -231,6 +235,13 @@ app.whenReady().then(async () => {
       toolsStatusTimer = undefined
       if (rendererReady && !startupTasks.isClosed) send('tools:status', inspectAllTools())
     }, 100)
+  })
+  ipcMain.handle('app:startupTiming', (event, timing: unknown) => {
+    if (!win || event.sender !== win.webContents || event.senderFrame !== win.webContents.mainFrame || !timing || typeof timing !== 'object') return
+    const values = timing as Record<string, unknown>
+    const keys = ['moduleEntry', 'vueMount', 'domInteractive', 'domContentLoaded', 'loadEventEnd']
+    const clean = Object.fromEntries(keys.filter(k => typeof values[k] === 'number' && Number.isFinite(values[k]) && (values[k] as number) >= 0 && (values[k] as number) < 600000).map(k => [k, Math.round(values[k] as number)]))
+    engineLog('app', `renderer timings since navigation (ms): ${JSON.stringify(clean)}`)
   })
   ipcMain.handle('app:rendererReady', (event, painted = false) => {
     if (!win || event.sender !== win.webContents || event.senderFrame !== win.webContents.mainFrame || startupTasks.isClosed) return

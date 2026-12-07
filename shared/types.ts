@@ -410,6 +410,7 @@ export interface TuberXApi {
   }
   app: {
     rendererReady(painted?: boolean): Promise<void>
+    startupTiming(timing: Record<string, number>): Promise<void>
     info(): Promise<AppInfo>
   }
   update: {

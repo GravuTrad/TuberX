@@ -54,6 +54,7 @@ const api: TuberXApi = {
   },
   app: {
     rendererReady: (painted) => invoke('app:rendererReady', painted ?? false),
+    startupTiming: (timing) => invoke('app:startupTiming', timing),
     info: () => invoke('app:info'),
   },
   update: {

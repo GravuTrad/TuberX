@@ -1,18 +1,9 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { extractUrls } from '@shared/urls'
 import TitleBar from '@/components/TitleBar.vue'
 import DropZone from '@/components/DropZone.vue'
 import QueueList from '@/components/QueueList.vue'
-import LaterPanel from '@/components/LaterPanel.vue'
-import SubscriptionsPanel from '@/components/SubscriptionsPanel.vue'
-import HistoryPanel from '@/components/HistoryPanel.vue'
-import SettingsPanel from '@/components/SettingsPanel.vue'
-import MultiLinkDialog from '@/components/MultiLinkDialog.vue'
-import TrimDialog from '@/components/TrimDialog.vue'
-import SplitDialog from '@/components/SplitDialog.vue'
-import RenameDialog from '@/components/RenameDialog.vue'
-import PlaylistPrompt from '@/components/PlaylistPrompt.vue'
 import Toasts from '@/components/Toasts.vue'
 import Icon from '@/components/Icon.vue'
 import { PRESET_FORMATS, presetLabel } from '@/lib/formats'
@@ -25,6 +16,16 @@ import { useLaterStore } from '@/stores/later'
 import { useHistoryStore } from '@/stores/history'
 import { useUiStore } from '@/stores/ui'
 import { ROW_DRAG_TYPE } from '@/lib/drag'
+
+const LaterPanel = defineAsyncComponent(() => import('@/components/LaterPanel.vue'))
+const HistoryPanel = defineAsyncComponent(() => import('@/components/HistoryPanel.vue'))
+const SubscriptionsPanel = defineAsyncComponent(() => import('@/components/SubscriptionsPanel.vue'))
+const SettingsPanel = defineAsyncComponent(() => import('@/components/SettingsPanel.vue'))
+const MultiLinkDialog = defineAsyncComponent(() => import('@/components/MultiLinkDialog.vue'))
+const TrimDialog = defineAsyncComponent(() => import('@/components/TrimDialog.vue'))
+const SplitDialog = defineAsyncComponent(() => import('@/components/SplitDialog.vue'))
+const RenameDialog = defineAsyncComponent(() => import('@/components/RenameDialog.vue'))
+const PlaylistPrompt = defineAsyncComponent(() => import('@/components/PlaylistPrompt.vue'))
 
 const queue = useQueueStore()
 const settings = useSettingsStore()
