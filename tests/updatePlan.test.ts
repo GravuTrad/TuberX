@@ -31,6 +31,9 @@ describe('install mode', () => {
     expect(installMode({ platform: 'win32', packaged: true, portableExe: 'D:\\TuberX.exe', portableDirWritable: true })).toEqual({ kind: 'portable' })
     expect(installMode({ platform: 'win32', packaged: true, portableExe: 'D:\\TuberX.exe', portableDirWritable: false })).toEqual({ kind: 'manual', reason: 'readonly' })
   })
+  test('Windows ZIP opens the release page instead of running the NSIS installer', () => {
+    expect(installMode({ platform: 'win32', packaged: true, zipDistribution: true })).toEqual({ kind: 'manual', reason: 'unsupported' })
+  })
   test('dev runs and other platforms never install in place', () => {
     expect(installMode({ platform: 'darwin', packaged: false, developerIdSigned: true })).toEqual({ kind: 'manual', reason: 'dev' })
     expect(installMode({ platform: 'linux', packaged: true })).toEqual({ kind: 'manual', reason: 'unsupported' })

@@ -24,6 +24,8 @@ export interface InstallEnv {
   packaged: boolean
   /** Windows portable: the exe the user started (PORTABLE_EXECUTABLE_FILE), else undefined. */
   portableExe?: string
+  /** Extract-once ZIP builds have no installer or self-extracting launcher to replace. */
+  zipDistribution?: boolean
   /** macOS: is the running bundle signed with our Developer ID? */
   developerIdSigned?: boolean
   /** Windows portable: can TuberX write next to its exe? */
@@ -33,6 +35,7 @@ export interface InstallEnv {
 export function installMode(env: InstallEnv): InstallMode {
   if (!env.packaged) return { kind: 'manual', reason: 'dev' }
   if (env.platform === 'win32') {
+    if (env.zipDistribution) return { kind: 'manual', reason: 'unsupported' }
     if (!env.portableExe) return { kind: 'installer' }
     return env.portableDirWritable ? { kind: 'portable' } : { kind: 'manual', reason: 'readonly' }
   }

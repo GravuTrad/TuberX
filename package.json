@@ -12,6 +12,7 @@
     "build:vite": "rm -rf dist dist-electron && vite build",
     "build": "rm -rf dist dist-electron && vite build && electron-builder",
     "build:win": "rm -rf dist dist-electron && vite build && electron-builder --win --x64",
+    "build:win:zip": "vite build && electron-builder --win zip --x64 --publish never --config scripts/windows-zip.cjs",
     "typecheck": "vue-tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.node.json",
     "test": "bun test",
     "tools:fetch": "bun scripts/fetch-tools.ts",
